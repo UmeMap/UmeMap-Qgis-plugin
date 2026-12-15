@@ -62,6 +62,63 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "Attributinställningarna har uppdaterats på {0} av {1} UmeMap-lager.",
         "Attribute settings updated on {0} of {1} UmeMap layers. See the UmeMap log for details.":
             "Attributinställningarna har uppdaterats på {0} av {1} UmeMap-lager. Se UmeMap-loggen för detaljer.",
+
+        # Overlaps
+        "Overlaps": "Överlapp",
+        "Overlapping layers": "Lager med överlapp",
+        "The area overlaps objects in these layers and can't be saved until the overlap is removed.":
+            "Ytan överlappar objekt i dessa lager och går inte att spara förrän överlappet är borttaget.",
+        "The overlap is being updated. Try again in a moment.":
+            "Överlappet uppdateras. Försök igen om en stund.",
+        "Show the overlap dialog": "Visa överlappsdialogen",
+
+        # Overlap dialog
+        "Back": "Tillbaka",
+        "Next": "Nästa",
+        "Perform": "Utför",
+        "Affected layers": "Berörda lager",
+        "Solution": "Lösning",
+        "Summary": "Sammanfattning",
+        "What should be done about the overlap with each layer?":
+            "Vad ska göras åt överlappet med varje lager?",
+        "Clip my area": "Klipp min yta",
+        "Clip the areas in {0}": "Klipp ytorna i {0}",
+        "Do nothing": "Gör ingenting",
+        "Your area is clipped where it overlaps.": "Din yta klipps där den överlappar.",
+        "The areas in the layer are clipped where they overlap your area.":
+            "Ytorna i lagret klipps där de överlappar din yta.",
+        "The layer is added to the map.": "Lagret läggs till i kartan.",
+        "Nothing is done.": "Inget görs.",
+        "Layers": "Lager",
+        "Layer": "Lager",
+        "Action": "Åtgärd",
+        "The areas in {0} are clipped but not saved. Save {0} before you save {1}.":
+            "Ytorna i {0} är klippta men inte sparade. Spara {0} före {1}.",
+
+        # Overlap results
+        "Your area: entirely within the overlap, not changed: {0}":
+            "Din yta: ligger helt inom överlappet, ändrades inte: {0}",
+        "Your area: would be split into several parts, which this layer does not allow, not changed: {0}":
+            "Din yta: skulle delas i flera delar, vilket lagret inte tillåter, ändrades inte: {0}",
+        "Your area: could not be changed: {0}": "Din yta: kunde inte ändras: {0}",
+        "{0}: entirely within your area, not changed: {1}":
+            "{0}: ligger helt inom din yta, ändrades inte: {1}",
+        "{0}: would be split into several parts, which the layer does not allow, not changed: {1}":
+            "{0}: skulle delas i flera delar, vilket lagret inte tillåter, ändrades inte: {1}",
+        "{0}: could not be changed: {1}": "{0}: kunde inte ändras: {1}",
+        "{0}: objects not found: {1}": "{0}: objekt hittades inte: {1}",
+        "{0}: objects that no longer overlap your area, not changed: {1}":
+            "{0}: objekt som inte längre överlappar din yta, ändrades inte: {1}",
+        "{0}: objects the server did not identify, not changed: {1}":
+            "{0}: objekt som servern inte angav, ändrades inte: {1}",
+        "layer not available": "lagret är inte tillgängligt",
+        "the plugin cannot find the id column, so the areas here cannot be clipped":
+            "pluginet hittar inte id-kolumnen, så ytorna här kan inte klippas",
+        "could not start editing": "kunde inte starta redigering",
+        "in the map": "finns i kartan",
+        "Add to map": "Lägg till i kartan",
+        "no permission": "ingen behörighet",
+        "Close": "Stäng",
     },
 }
 

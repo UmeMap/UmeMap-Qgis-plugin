@@ -23,6 +23,8 @@ from .features.style_manager import StyleService, StyleActions
 from .features.layer_browser import BrowserDock
 from .features.codelist_widget import UmeMapCodeListWidgetFactory, FieldLinkerRegistry
 from .features.edit_refresh import CommitRefresher
+from .features.overlap_viewer import OverlapWatcher
+from .features.overlap_viewer.icons import material_icon
 from .features.value_map_display import StoredValueDisplay, StoredValueMapWidgetFactory, WIDGET_TYPE
 from .ui import UmeMapDialog
 
@@ -85,6 +87,9 @@ class UmeMap:
         # Reload layers after saving so values set by the database are shown
         self._commit_refresher = CommitRefresher(self.style_service.is_umemap_layer)
 
+        # Show where a refused save overlaps objects in related layers
+        self._overlap_watcher = OverlapWatcher(iface, self.style_service.is_umemap_layer, self.tr)
+
         # Layer browser dock and UmeMap toolbar (created in initGui)
         self.browser_dock = None
         self.toolbar = None
@@ -101,9 +106,11 @@ class UmeMap:
         QgsProject.instance().layerWasAdded.connect(self.style_service.on_layer_added)
         QgsProject.instance().layerWasAdded.connect(self._field_linker_registry.register_layer)
         QgsProject.instance().layerWasAdded.connect(self._commit_refresher.register_layer)
+        QgsProject.instance().layerWasAdded.connect(self._overlap_watcher.register_layer)
         QgsProject.instance().layerWasAdded.connect(self._stored_value_display.apply)
         QgsProject.instance().writeMapLayer.connect(self._stored_value_display.on_write_map_layer)
         self._commit_refresher.register_existing_layers()
+        self._overlap_watcher.register_existing_layers()
         self._stored_value_display.register_existing_layers()
 
     def _on_style_updated(self, layer):
@@ -137,7 +144,7 @@ class UmeMap:
         """
         Add a toolbar icon to the toolbar.
 
-        :param icon_path: Path to the icon for this action.
+        :param icon_path: Path to the icon for this action, or a QIcon.
         :param text: Text that should be shown in menu items for this action.
         :param callback: Function to be called when the action is triggered.
         :param enabled_flag: A flag indicating if the action should be enabled.
@@ -149,7 +156,7 @@ class UmeMap:
         :returns: The action that was created.
         :rtype: QAction
         """
-        icon = QIcon(icon_path)
+        icon = icon_path if isinstance(icon_path, QIcon) else QIcon(icon_path)
         action = QAction(icon, text, parent)
         action.triggered.connect(callback)
         action.setEnabled(enabled_flag)
@@ -241,6 +248,17 @@ class UmeMap:
             browser_action.setCheckable(True)
             self.browser_dock.visibilityChanged.connect(browser_action.setChecked)
 
+        # Opens the overlap dialog again; enabled while there are overlaps
+        overlap_action = self.add_action(
+            material_icon('join_inner'),
+            text=self.tr('Overlaps'),
+            callback=self._overlap_watcher.open_dialog,
+            enabled_flag=False,
+            parent=self.iface.mainWindow(),
+            status_tip=self.tr('Show the overlap dialog'),
+        )
+        self._overlap_watcher.set_availability_callback(overlap_action.setEnabled)
+
         # Update styles / attribute settings on all UmeMap layers
         for update_all_action in (self.style_actions.update_all_action,
                                   self.style_actions.update_all_attributes_action):
@@ -288,6 +306,7 @@ class UmeMap:
         # Clean up field linkers
         self._field_linker_registry.unregister_all()
         self._commit_refresher.unregister_all()
+        self._overlap_watcher.unregister_all()
         self._stored_value_display.restore_all()
 
         # Disconnect signals
@@ -301,6 +320,10 @@ class UmeMap:
             pass
         try:
             QgsProject.instance().layerWasAdded.disconnect(self._commit_refresher.register_layer)
+        except Exception:  # nosec B110
+            pass
+        try:
+            QgsProject.instance().layerWasAdded.disconnect(self._overlap_watcher.register_layer)
         except Exception:  # nosec B110
             pass
         try:

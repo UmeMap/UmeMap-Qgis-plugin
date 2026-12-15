@@ -1,0 +1,830 @@
+# -*- coding: utf-8 -*-
+"""
+Overlap Model - Pure helpers for the GetOverlaps request and response.
+
+Nothing here imports QGIS, so the logic can be tested without a QGIS installation.
+"""
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from urllib.parse import quote, urlsplit
+
+# Attributes that carry the primary key of a feature loaded through the QGIS WFS provider, in the order
+# they are tried. The UmeMap server declares its primary key column "OrgDataObjectGuid" in the schema, so
+# the provider shows it as an attribute. "gml_id" and "wktid" are only there if a server declares them.
+FEATURE_ID_FIELDS = ("OrgDataObjectGuid", "gml_id", "wktid")
+
+# Smallest side of the zoom extent, in layer units, so a sliver still gets a usable view:
+# about 5 m in a projected CRS (metres) and in a geographic CRS (degrees)
+MIN_EXTENT_SIZE = 5.0
+MIN_EXTENT_SIZE_DEGREES = 0.00005
+
+# Polygon parts smaller than this (m2) are thrown away after the overlap has been trimmed off
+MIN_SLIVER_AREA = 0.01
+
+# Two areas overlap only if they share more than this (m2) and still do after both are shrunk by the distance (m),
+# like the server decides. A degree is about 111 km at the equator; used when the CRS is geographic.
+OVERLAP_MIN_AREA = 0.0001
+OVERLAP_SHRINK_DISTANCE = 0.005
+METERS_PER_DEGREE = 111320.0
+
+# What trimming the overlap off an area gives
+TRIM_OK = "ok"
+TRIM_EMPTY = "empty"
+TRIM_SPLIT = "split"
+TRIM_FAILED = "failed"
+
+# What the user can choose to do about the overlap with a layer
+ACTION_CLIP_MINE = "clip_mine"
+ACTION_CLIP_THEIRS = "clip_theirs"
+ACTION_NOTHING = "nothing"
+
+# After a failed request no new request goes to the same host for this long
+BACKOFF_SECONDS = 30.0
+# A request that has not finished after this long is aborted
+REQUEST_TIMEOUT_SECONDS = 15
+
+
+class OverlapResponseError(ValueError):
+    """The server answered, but not with a GeoJSON FeatureCollection."""
+
+
+@dataclass
+class SnapshotEntry:
+    """A geometry that was drawn or changed and should be checked."""
+    key: str
+    feature_id: Optional[str]
+    geometry: Dict[str, Any]
+    fid: Optional[int] = None  # QGIS feature id in the edit buffer, not sent to the server
+
+
+@dataclass
+class Overlap:
+    """One overlap between an edited geometry and an object in a related layer."""
+    key: str
+    layer_code: str
+    layer_title: str
+    type_name: str
+    overlapping_feature_id: str
+    area: float
+    geometry: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class AffectedLayer:
+    """A related layer that has at least one overlap."""
+    title: str
+    type_name: str
+    overlap_count: int = 0
+    area: float = 0.0
+    in_map: bool = False
+
+    @property
+    def identity(self) -> str:
+        """Key of the layer among the affected layers."""
+        return layer_identity(self.type_name, self.title)
+
+    @property
+    def addable(self) -> bool:
+        """True if the layer can be added to the map: the server named it and it is not there yet."""
+        return bool(self.type_name) and not self.in_map
+
+
+@dataclass
+class TrimTarget:
+    """An edited object that has overlaps to trim off."""
+    key: str
+    fid: int
+    overlaps: List[Overlap]
+
+
+def decide_trim(part_count: int, layer_is_multipart: bool) -> str:
+    """
+    Decide what to do with the polygon parts left when the overlap has been taken off an area.
+
+    :param part_count: Number of polygon parts left, after tiny slivers were thrown away
+    :param layer_is_multipart: True if the layer holds multipart geometries
+    :return: TRIM_EMPTY (nothing left, leave the object as it is), TRIM_SPLIT (several parts in a
+        single-part layer, leave the object as it is) or TRIM_OK
+    """
+    if part_count <= 0:
+        return TRIM_EMPTY
+    if part_count > 1 and not layer_is_multipart:
+        return TRIM_SPLIT
+    return TRIM_OK
+
+
+def plan_trim(objects: Iterable[Tuple[str, Optional[int], List[Overlap]]],
+              alive_fids: Iterable[int]) -> Tuple[List[TrimTarget], List[str]]:
+    """
+    Pick the objects to trim: those that have overlaps and still have an unsaved geometry.
+
+    :param objects: (key, feature id, overlaps) of each object, from OverlapStore.objects
+    :param alive_fids: Ids of the features with an unsaved geometry in the edit buffer
+    :return: (objects to trim, keys of objects that can't be trimmed)
+    """
+    alive = set(alive_fids)
+    targets: List[TrimTarget] = []
+    skipped: List[str] = []
+    for key, fid, overlaps in objects:
+        if not overlaps:
+            continue
+        if fid is None or fid not in alive:
+            skipped.append(key)
+        else:
+            targets.append(TrimTarget(key=key, fid=fid, overlaps=overlaps))
+    return targets, skipped
+
+
+def shrink_distance(crs_is_geographic: bool) -> float:
+    """The distance to shrink areas by before testing if they overlap, in the units of the CRS."""
+    return OVERLAP_SHRINK_DISTANCE / METERS_PER_DEGREE if crs_is_geographic else OVERLAP_SHRINK_DISTANCE
+
+
+def still_overlaps(shared_area: Optional[float], shrunk_areas_meet: Optional[bool]) -> Optional[bool]:
+    """
+    Tell if two areas overlap in a way the server would refuse.
+
+    :param shared_area: Area (m2) of what the two areas share, None if it could not be measured
+    :param shrunk_areas_meet: True if the areas still meet after both are shrunk, None if it could not be tested
+    :return: False if they do not overlap, True if they do, None if that can't be told
+    """
+    if shared_area is not None and shared_area < OVERLAP_MIN_AREA:
+        return False
+    if shrunk_areas_meet is False:
+        return False
+    if shared_area is None or shrunk_areas_meet is None:
+        return None
+    return True
+
+
+def drop_resolved_overlaps(overlaps: Iterable[Overlap],
+                           still_overlapping: Callable[[Overlap], Optional[bool]]) -> List[Overlap]:
+    """
+    Drop the overlaps that an unsaved edit has already resolved; those that can't be judged are kept.
+
+    :param overlaps: Overlaps from the server
+    :param still_overlapping: Tells for one overlap if it still exists (True), is resolved (False) or is unknown (None)
+    """
+    return [overlap for overlap in overlaps if still_overlapping(overlap) is not False]
+
+
+class PendingEdits:
+    """
+    The geometries edited since the last check, collected so that one user action gives one request.
+
+    New features have negative ids in the edit buffer. A feature that is new is always sent as
+    new, even if its geometry is changed again before the check.
+    """
+
+    def __init__(self) -> None:
+        self._added: Dict[int, None] = {}
+        self._changed: Dict[int, None] = {}
+
+    def feature_added(self, fid: int) -> None:
+        """Note a feature that was added."""
+        self._changed.pop(fid, None)
+        self._added[fid] = None
+
+    def geometry_changed(self, fid: int) -> None:
+        """Note a feature whose geometry was changed."""
+        if fid < 0 or fid in self._added:
+            self._added[fid] = None
+        else:
+            self._changed[fid] = None
+
+    def feature_deleted(self, fid: int) -> None:
+        """Forget a feature that was deleted."""
+        self._added.pop(fid, None)
+        self._changed.pop(fid, None)
+
+    def is_empty(self) -> bool:
+        """True if nothing is waiting to be checked."""
+        return not self._added and not self._changed
+
+    def take(self) -> Tuple[List[int], List[int]]:
+        """
+        Hand over what is waiting and start over.
+
+        :return: (ids of added features, ids of features with a changed geometry)
+        """
+        added, changed = list(self._added), list(self._changed)
+        self._added.clear()
+        self._changed.clear()
+        return added, changed
+
+
+def result_signature(overlaps: Iterable[Overlap]) -> Tuple[Tuple[str, str, str, float], ...]:
+    """Identify an answer by what it says: which geometry overlaps which object, and by how much."""
+    return tuple(sorted(
+        (overlap.key, overlap.type_name, overlap.overlapping_feature_id, round(overlap.area, 3))
+        for overlap in overlaps))
+
+
+class SeenResults:
+    """Remembers the last answer shown per layer, so the same answer is not shown twice."""
+
+    def __init__(self) -> None:
+        self._signatures: Dict[str, Tuple] = {}
+
+    def is_new(self, layer_id: str, overlaps: List[Overlap]) -> bool:
+        """
+        Tell whether an answer should be shown, and remember it.
+
+        An empty answer is never shown, and it makes the next non-empty answer count as new.
+
+        :param layer_id: Id of the edited layer
+        :param overlaps: Overlaps from the server
+        :return: True if the answer is non-empty and differs from the last one shown for the layer
+        """
+        if not overlaps:
+            self._signatures.pop(layer_id, None)
+            return False
+        signature = result_signature(overlaps)
+        if self._signatures.get(layer_id) == signature:
+            return False
+        self._signatures[layer_id] = signature
+        return True
+
+    def forget(self, layer_id: str) -> None:
+        """Forget the last answer for a layer."""
+        self._signatures.pop(layer_id, None)
+
+
+def index_above(order: List[Optional[str]], layer_id: str) -> Optional[int]:
+    """
+    Where to insert a layer so it lands directly above another one.
+
+    :param order: Layer ids of the children of a layer tree group, top first (None for a subgroup)
+    :param layer_id: Id of the layer to go above
+    :return: Insert index, None if the layer is not in the list
+    """
+    return order.index(layer_id) if layer_id in order else None
+
+
+def index_below(order: List[Optional[str]], layer_id: str, offset: int = 0) -> Optional[int]:
+    """
+    Where to insert a layer so it lands below another one.
+
+    :param order: Layer ids of the children of a layer tree group, top first (None for a subgroup)
+    :param layer_id: Id of the layer to go below
+    :param offset: Number of layers already inserted below it, which this one goes after
+    :return: Insert index, None if the layer is not in the list
+    """
+    return order.index(layer_id) + 1 + offset if layer_id in order else None
+
+
+def host_of(url: str) -> str:
+    """The host part of a URL, used to pause requests to a server that fails."""
+    return urlsplit(url).netloc.lower()
+
+
+def merge_entries(earlier: Iterable[SnapshotEntry], later: Iterable[SnapshotEntry],
+                  alive_fids: Iterable[int]) -> List[SnapshotEntry]:
+    """
+    Combine the entries of a request that was cancelled with those of the request that replaces it.
+
+    :param earlier: Entries of the cancelled request
+    :param later: Entries of the new request, which win when the key is the same
+    :param alive_fids: Ids of the features that still have an unsaved geometry in the edit buffer
+    :return: Earlier entries that are still alive and not replaced, then the later entries
+    """
+    alive = set(alive_fids)
+    replaced = {entry.key for entry in later}
+    kept = [entry for entry in earlier if entry.key not in replaced and entry.fid in alive]
+    return kept + list(later)
+
+
+class RequestSequence:
+    """Numbers the requests per layer, so an answer to an outdated request can be recognised."""
+
+    def __init__(self) -> None:
+        self._current: Dict[str, int] = {}
+
+    def next(self, layer_id: str) -> int:
+        """Start a new request for the layer; every earlier request becomes outdated."""
+        token = self._current.get(layer_id, 0) + 1
+        self._current[layer_id] = token
+        return token
+
+    def invalidate(self, layer_id: str) -> None:
+        """Make every request for the layer outdated, e.g. when the layer stops being edited."""
+        self.next(layer_id)
+
+    def is_current(self, layer_id: str, token: int) -> bool:
+        """True if the token belongs to the latest request for the layer."""
+        return self._current.get(layer_id) == token
+
+
+class Backoff:
+    """Pauses requests to a host for a while after one failed."""
+
+    def __init__(self, seconds: float = BACKOFF_SECONDS) -> None:
+        self._seconds = seconds
+        self._until: Dict[str, float] = {}
+
+    def blocked(self, host: str, now: float) -> bool:
+        """True if no request should be sent to the host right now."""
+        until = self._until.get(host)
+        return until is not None and now < until
+
+    def record_failure(self, host: str, now: float) -> bool:
+        """
+        Note a failed request.
+
+        :return: True if this starts a new pause, so the caller logs it once
+        """
+        if self.blocked(host, now):
+            return False
+        self._until[host] = now + self._seconds
+        return True
+
+    def record_success(self, host: str) -> None:
+        """Note a request that worked."""
+        self._until.pop(host, None)
+
+
+class OverlapStore:
+    """
+    The overlaps found so far, kept per edited object so that one object's answer does not
+    replace another's.
+
+    Objects are identified by the key sent to the server. The QGIS feature id of each key is kept
+    so overlaps can be dropped when the object is deleted or the edit is undone.
+    """
+
+    def __init__(self) -> None:
+        self._overlaps: Dict[str, Dict[str, List[Overlap]]] = {}
+        self._fids: Dict[str, Dict[int, str]] = {}
+
+    def update(self, layer_id: str, checked: Iterable[Tuple[str, Optional[int]]],
+               overlaps: Iterable[Overlap]) -> None:
+        """
+        Store the answer to a request.
+
+        :param layer_id: Id of the edited layer
+        :param checked: (key, feature id) of every geometry that was sent; their old overlaps are replaced
+        :param overlaps: Overlaps in the answer
+        """
+        by_key = self._overlaps.setdefault(layer_id, {})
+        fids = self._fids.setdefault(layer_id, {})
+        for key, fid in checked:
+            by_key.pop(key, None)
+            if fid is not None:
+                fids[fid] = key
+        for overlap in overlaps:
+            by_key.setdefault(overlap.key, []).append(overlap)
+
+    def retain(self, layer_id: str, alive_fids: Iterable[int]) -> bool:
+        """
+        Drop the overlaps of objects that no longer have an unsaved geometry (deleted or undone).
+
+        :param layer_id: Id of the edited layer
+        :param alive_fids: Ids of the features with an unsaved geometry in the edit buffer
+        :return: True if something was dropped
+        """
+        alive = set(alive_fids)
+        by_key = self._overlaps.get(layer_id, {})
+        fids = self._fids.get(layer_id, {})
+        changed = False
+        for fid in [fid for fid in fids if fid not in alive]:
+            key = fids.pop(fid)
+            if by_key.pop(key, None):
+                changed = True
+        return changed
+
+    def objects(self, layer_id: str) -> List[Tuple[str, Optional[int], List[Overlap]]]:
+        """(key, feature id, overlaps) of every object that has overlaps; the id is None if not known."""
+        key_fids = {key: fid for fid, key in self._fids.get(layer_id, {}).items()}
+        return [(key, key_fids.get(key), list(group))
+                for key, group in self._overlaps.get(layer_id, {}).items() if group]
+
+    def fids(self, layer_id: str) -> List[int]:
+        """Feature ids of every object of the layer that has been checked, with or without overlaps."""
+        return list(self._fids.get(layer_id, {}))
+
+    def overlaps(self, layer_id: str) -> List[Overlap]:
+        """All overlaps of the layer, of every object."""
+        return [overlap for group in self._overlaps.get(layer_id, {}).values() for overlap in group]
+
+    def clear(self, layer_id: str) -> None:
+        """Forget everything about a layer."""
+        self._overlaps.pop(layer_id, None)
+        self._fids.pop(layer_id, None)
+
+
+def build_overlaps_url(wfs_url: str, type_name: str) -> str:
+    """
+    Build the URL of the GetOverlaps request.
+
+    :param wfs_url: WFS service URL without query string
+    :param type_name: WFS type name of the edited layer
+    :return: Request URL
+    """
+    return f"{wfs_url.rstrip('/')}?service=WFS&request=GetOverlaps&typeName={quote(type_name, safe='')}"
+
+
+def build_request_body(entries: Iterable[SnapshotEntry]) -> bytes:
+    """
+    Build the JSON body of the GetOverlaps request.
+
+    :param entries: Geometries to check
+    :return: UTF-8 encoded JSON
+    """
+    features = [
+        {"key": entry.key, "featureId": entry.feature_id, "geometry": entry.geometry}
+        for entry in entries
+    ]
+    return json.dumps({"features": features}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def parse_overlap_response(content: bytes) -> List[Overlap]:
+    """
+    Read the GeoJSON FeatureCollection returned by GetOverlaps.
+
+    :param content: Response body
+    :return: One Overlap per feature, empty if there are no overlaps
+    :raises OverlapResponseError: If the body is not a FeatureCollection
+    """
+    try:
+        document = json.loads(content.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise OverlapResponseError(f"invalid JSON: {error}") from error
+
+    if not isinstance(document, dict) or document.get("type") != "FeatureCollection":
+        raise OverlapResponseError("not a FeatureCollection")
+
+    overlaps: List[Overlap] = []
+    for feature in document.get("features") or []:
+        if not isinstance(feature, dict):
+            continue
+        properties = feature.get("properties") or {}
+        geometry = feature.get("geometry")
+        overlaps.append(Overlap(
+            key=_text(properties.get("key")),
+            layer_code=_text(properties.get("layerCode")),
+            layer_title=_text(properties.get("layerTitle")),
+            type_name=_text(properties.get("typeName")),
+            overlapping_feature_id=_text(properties.get("overlappingFeatureId")),
+            area=_number(properties.get("area")),
+            geometry=geometry if isinstance(geometry, dict) else None,
+        ))
+    return overlaps
+
+
+def normalize_type_name(type_name: Optional[str]) -> str:
+    """
+    Reduce a WFS type name to a form that can be compared: no namespace prefix, lower case.
+
+    :param type_name: Type name such as "UmeMap:Fastigheter" or "Fastigheter"
+    :return: Comparable name, empty for None
+    """
+    if not type_name:
+        return ""
+    return type_name.strip().split(":")[-1].lower()
+
+
+def layer_identity(type_name: Optional[str], title: str) -> str:
+    """Key of an affected layer: its type name, or its title when the server gave no type name."""
+    return normalize_type_name(type_name) or "title:" + (title or "").strip().lower()
+
+
+def overlap_identity(overlap: Overlap) -> str:
+    """The identity of the layer an overlap belongs to."""
+    return layer_identity(overlap.type_name, overlap.layer_title)
+
+
+def allowed_actions(layer: AffectedLayer, edited_type_name: str = "") -> List[str]:
+    """
+    The choices offered for an affected layer.
+
+    The areas of a layer can only be clipped if the user may read it (the server named it), and
+    never in the edited layer itself.
+
+    :param layer: The affected layer
+    :param edited_type_name: WFS type name of the edited layer
+    :return: Actions, the default first
+    """
+    actions = [ACTION_CLIP_MINE]
+    if layer.type_name and normalize_type_name(layer.type_name) != normalize_type_name(edited_type_name):
+        actions.append(ACTION_CLIP_THEIRS)
+    actions.append(ACTION_NOTHING)
+    return actions
+
+
+def sanitize_choices(layers: Iterable[AffectedLayer], choices: Mapping[str, str],
+                     edited_type_name: str = "") -> Dict[str, str]:
+    """
+    One valid choice per layer: the one given, or the default if there is none or it is not allowed.
+
+    :param layers: Affected layers
+    :param choices: Layer identity to action
+    :param edited_type_name: WFS type name of the edited layer
+    """
+    result: Dict[str, str] = {}
+    for layer in layers:
+        allowed = allowed_actions(layer, edited_type_name)
+        choice = choices.get(layer.identity)
+        result[layer.identity] = choice if choice in allowed else allowed[0]
+    return result
+
+
+@dataclass
+class NeighbourStep:
+    """Clip the areas of a neighbour layer where they overlap the edited area."""
+    identity: str
+    title: str
+    type_name: str
+    overlaps: List[Overlap]
+
+
+@dataclass
+class ExecutionPlan:
+    """What to do when the user clicks Perform."""
+    neighbours: List[NeighbourStep] = field(default_factory=list)
+    own_identities: List[str] = field(default_factory=list)
+
+    def steps(self) -> List[Tuple[str, Any]]:
+        """The steps in the order they are done: neighbour layers first, then the edited area."""
+        steps: List[Tuple[str, Any]] = [("neighbour", step) for step in self.neighbours]
+        if self.own_identities:
+            steps.append(("own", list(self.own_identities)))
+        return steps
+
+
+def build_plan(layers: Iterable[AffectedLayer], choices: Mapping[str, str], overlaps: Iterable[Overlap],
+               edited_type_name: str = "") -> ExecutionPlan:
+    """
+    Turn the choice per layer into steps.
+
+    :param layers: Affected layers
+    :param choices: Layer identity to action
+    :param overlaps: All overlaps of the edited layer
+    :param edited_type_name: WFS type name of the edited layer
+    """
+    layers = list(layers)
+    overlaps = list(overlaps)
+    valid = sanitize_choices(layers, choices, edited_type_name)
+    plan = ExecutionPlan()
+    for layer in layers:
+        action = valid[layer.identity]
+        if action == ACTION_CLIP_MINE:
+            plan.own_identities.append(layer.identity)
+        elif action == ACTION_CLIP_THEIRS:
+            plan.neighbours.append(NeighbourStep(
+                identity=layer.identity, title=layer.title, type_name=layer.type_name,
+                overlaps=[overlap for overlap in overlaps if overlap_identity(overlap) == layer.identity]))
+    return plan
+
+
+def filter_objects(objects: Iterable[Tuple[str, Optional[int], List[Overlap]]],
+                   identities: Iterable[str]) -> List[Tuple[str, Optional[int], List[Overlap]]]:
+    """Keep only the overlaps of the given layers; objects with none left are dropped."""
+    wanted = set(identities)
+    result = []
+    for key, fid, overlaps in objects:
+        kept = [overlap for overlap in overlaps if overlap_identity(overlap) in wanted]
+        if kept:
+            result.append((key, fid, kept))
+    return result
+
+
+def neighbour_ids(overlaps: Iterable[Overlap]) -> Tuple[Dict[str, List[str]], int]:
+    """
+    Group the overlapped neighbour objects.
+
+    :param overlaps: Overlaps with one neighbour layer
+    :return: (primary key of neighbour object -> keys of the edited objects that overlap it,
+        number of overlaps whose neighbour object is not known)
+    """
+    by_id: Dict[str, List[str]] = {}
+    unknown = 0
+    for overlap in overlaps:
+        if not overlap.overlapping_feature_id.strip():
+            unknown += 1
+            continue
+        keys = by_id.setdefault(overlap.overlapping_feature_id.strip(), [])
+        if overlap.key not in keys:
+            keys.append(overlap.key)
+    return by_id, unknown
+
+
+def pick_pk_field(field_names: Iterable[str]) -> Optional[str]:
+    """The attribute that holds the primary key of the features of a layer, None if there is none."""
+    by_lower = {name.lower(): name for name in field_names}
+    for candidate in FEATURE_ID_FIELDS:
+        if candidate.lower() in by_lower:
+            return by_lower[candidate.lower()]
+    return None
+
+
+def action_description(layer: AffectedLayer, action: str, tr: Callable[[str], str]) -> str:
+    """The text of the summary step for one layer: what will happen to it, without the name of the layer."""
+    if action == ACTION_CLIP_MINE:
+        return tr("Your area is clipped where it overlaps.")
+    if action == ACTION_CLIP_THEIRS:
+        text = tr("The areas in the layer are clipped where they overlap your area.")
+        if not layer.in_map:
+            text += " " + tr("The layer is added to the map.")
+        return text
+    return tr("Nothing is done.")
+
+
+def save_notice(layers: Iterable[AffectedLayer], choices: Mapping[str, str], tr: Callable[[str], str],
+                edited_title: str, edited_type_name: str = "",
+                emphasis: Callable[[str], str] = lambda name: name) -> str:
+    """
+    The note that clipped neighbour layers are not saved and must be saved before the edited layer.
+
+    :param emphasis: Marks up a layer name in the text, e.g. to make it bold
+    :return: The text, empty if no neighbour layer is clipped
+    """
+    layers = list(layers)
+    valid = sanitize_choices(layers, choices, edited_type_name)
+    clipped = [emphasis(layer.title) for layer in layers if valid[layer.identity] == ACTION_CLIP_THEIRS]
+    if not clipped:
+        return ""
+    return tr("The areas in {0} are clipped but not saved. Save {0} before you save {1}.").format(
+        ", ".join(clipped), emphasis(edited_title))
+
+
+def same_service(url_a: Optional[str], url_b: Optional[str]) -> bool:
+    """True if two WFS service URLs point at the same service (query string, case and a final slash ignored)."""
+    def key(url: Optional[str]) -> tuple:
+        parts = urlsplit((url or "").strip())
+        return parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/").lower()
+    return bool(url_a) and bool(url_b) and key(url_a) == key(url_b)
+
+
+def affected_layers(overlaps: Iterable[Overlap], existing_layers: Iterable[Tuple[Optional[str], Optional[str]]],
+                    service_url: str) -> List[AffectedLayer]:
+    """
+    List the layers the overlaps touch, once each, and tell which are already in the map.
+
+    :param overlaps: Overlaps from the server
+    :param existing_layers: (WFS service URL, WFS type name) of the layers in the project
+    :param service_url: WFS service URL of the edited layer, which the affected layers belong to
+    :return: Unique layers in order of first appearance, sorted by title
+    """
+    existing = {normalize_type_name(name) for url, name in existing_layers if same_service(url, service_url)}
+    accumulators: Dict[str, AffectedLayer] = {}
+
+    for overlap in overlaps:
+        type_key = normalize_type_name(overlap.type_name)
+        identity = overlap_identity(overlap)
+        layer = accumulators.get(identity)
+        if layer is None:
+            layer = AffectedLayer(
+                title=overlap.layer_title or overlap.type_name,
+                type_name=overlap.type_name,
+                in_map=bool(type_key) and type_key in existing,
+            )
+            accumulators[identity] = layer
+        layer.overlap_count += 1
+        layer.area += overlap.area
+
+    return sorted(accumulators.values(), key=lambda item: item.title.lower())
+
+
+def read_feature_id(values: Mapping[str, Any]) -> Optional[str]:
+    """
+    Find the primary key of a feature from its attribute values.
+
+    :param values: Attribute name to value
+    :return: The key as text, None if no key attribute has a value
+    """
+    by_name = {str(name).lower(): value for name, value in values.items()}
+
+    for candidate in FEATURE_ID_FIELDS:
+        value = by_name.get(candidate.lower())
+        if _is_blank(value):
+            continue
+        return str(value).strip()
+    return None
+
+
+def geojson_to_wkt(geometry: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """
+    Convert a GeoJSON geometry to WKT (x and y only).
+
+    :param geometry: GeoJSON geometry object
+    :return: WKT, None if the geometry is missing or of an unknown type
+    """
+    if not isinstance(geometry, Mapping):
+        return None
+
+    kind = geometry.get("type")
+    try:
+        if kind == "GeometryCollection":
+            parts = [geojson_to_wkt(part) for part in geometry.get("geometries") or []]
+            if any(part is None for part in parts):
+                return None
+            return "GEOMETRYCOLLECTION EMPTY" if not parts else f"GEOMETRYCOLLECTION ({', '.join(parts)})"
+
+        coordinates = geometry.get("coordinates")
+        if kind == "Point":
+            return "POINT EMPTY" if not coordinates else f"POINT ({_position(coordinates)})"
+        if kind == "MultiPoint":
+            return _wkt("MULTIPOINT", coordinates, lambda c: "(" + ", ".join(f"({_position(p)})" for p in c) + ")")
+        if kind == "LineString":
+            return _wkt("LINESTRING", coordinates, _ring)
+        if kind == "MultiLineString":
+            return _wkt("MULTILINESTRING", coordinates, lambda c: _join(c, _ring))
+        if kind == "Polygon":
+            return _wkt("POLYGON", coordinates, lambda c: _join(c, _ring))
+        if kind == "MultiPolygon":
+            return _wkt("MULTIPOLYGON", coordinates, lambda c: _join(c, lambda p: _join(p, _ring)))
+    except (TypeError, ValueError, IndexError):
+        return None
+    return None
+
+
+def polygonal_geometry(geometry: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """
+    Keep only the polygon parts of a GeoJSON geometry, for a layer that holds polygons.
+
+    :param geometry: GeoJSON geometry object, possibly a GeometryCollection
+    :return: A Polygon or MultiPolygon, None if there is no polygon part
+    """
+    polygons: List[Any] = []
+    _collect_polygons(geometry, polygons)
+    if not polygons:
+        return None
+    if len(polygons) == 1:
+        return {"type": "Polygon", "coordinates": polygons[0]}
+    return {"type": "MultiPolygon", "coordinates": polygons}
+
+
+def _collect_polygons(geometry: Optional[Mapping[str, Any]], polygons: List[Any]) -> None:
+    if not isinstance(geometry, Mapping):
+        return
+    kind = geometry.get("type")
+    coordinates = geometry.get("coordinates")
+    if kind == "Polygon" and coordinates:
+        polygons.append(coordinates)
+    elif kind == "MultiPolygon" and coordinates:
+        polygons.extend(polygon for polygon in coordinates if polygon)
+    elif kind == "GeometryCollection":
+        for part in geometry.get("geometries") or []:
+            _collect_polygons(part, polygons)
+
+
+def padded_extent(min_x: float, min_y: float, max_x: float, max_y: float, margin: float = 0.25,
+                  min_size: float = MIN_EXTENT_SIZE) -> tuple:
+    """
+    Grow an extent by a margin, and to a minimum size, so a thin overlap is still visible.
+
+    :param min_x: West edge
+    :param min_y: South edge
+    :param max_x: East edge
+    :param max_y: North edge
+    :param margin: Fraction of the larger side added on each side
+    :param min_size: Smallest side before the margin, in layer units
+    :return: (min_x, min_y, max_x, max_y)
+    """
+    width = max(max_x - min_x, min_size)
+    height = max(max_y - min_y, min_size)
+    pad = max(width, height) * margin
+    center_x = (min_x + max_x) / 2.0
+    center_y = (min_y + max_y) / 2.0
+    return (center_x - width / 2.0 - pad, center_y - height / 2.0 - pad,
+            center_x + width / 2.0 + pad, center_y + height / 2.0 + pad)
+
+
+def _wkt(name: str, coordinates: Any, render) -> Optional[str]:
+    if not coordinates:
+        return f"{name} EMPTY"
+    return f"{name} {render(coordinates)}"
+
+
+def _position(position: Any) -> str:
+    return f"{float(position[0])!r} {float(position[1])!r}"
+
+
+def _ring(positions: Any) -> str:
+    return "(" + ", ".join(_position(position) for position in positions) + ")"
+
+
+def _join(items: Any, render) -> str:
+    return "(" + ", ".join(render(item) for item in items) + ")"
+
+
+def _is_blank(value: Any) -> bool:
+    if value is None:
+        return True
+    is_null = getattr(value, "isNull", None)
+    if callable(is_null) and type(value).__name__ == "QVariant":
+        return bool(is_null())
+    return isinstance(value, str) and not value.strip()
+
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _number(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
