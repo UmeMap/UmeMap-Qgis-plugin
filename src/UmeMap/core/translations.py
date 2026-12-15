@@ -121,6 +121,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "{0} objects": "{0} objekt",
         "Number of objects in the layer that your area overlaps":
             "Antal objekt i lagret som din yta överlappar",
+        "Layers with a lock can not be changed by you, so their areas can not be clipped.":
+            "Lager med lås kan du inte ändra, så deras ytor kan inte klippas.",
         "You do not have permission to change {0}, so its areas can not be clipped.":
             "Du har inte behörighet att ändra {0}, så dess ytor kan inte klippas.",
         "You do not have permission to read the layer, so it can not be added to the map.":

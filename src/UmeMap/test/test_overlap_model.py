@@ -108,9 +108,9 @@ class ParseResponseTests(unittest.TestCase):
 class AffectedLayersTests(unittest.TestCase):
     def _overlaps(self):
         return model.parse_overlap_response(_response(
-            _feature(type_name="UmeMap:Fastigheter", title="Fastigheter", area=1.0),
-            _feature(type_name="UmeMap:Fastigheter", title="Fastigheter", area=2.0),
-            _feature(type_name="UmeMap:Bryggor", title="Bryggor", area=4.0),
+            _feature(type_name="UmeMap:Fastigheter", title="Fastigheter", area=1.0, overlappingFeatureId="1"),
+            _feature(type_name="UmeMap:Fastigheter", title="Fastigheter", area=2.0, overlappingFeatureId="2"),
+            _feature(type_name="UmeMap:Bryggor", title="Bryggor", area=4.0, overlappingFeatureId="3"),
         ))
 
     def test_layers_are_unique_with_count_and_area(self):
@@ -119,6 +119,20 @@ class AffectedLayersTests(unittest.TestCase):
         fastigheter = layers[1]
         self.assertEqual(fastigheter.overlap_count, 2)
         self.assertEqual(fastigheter.area, 3.0)
+
+    def test_count_is_of_distinct_objects_not_of_hits(self):
+        overlaps = [model.Overlap("a", "P", "Park", "UmeMap:Park", "7", 1.0),
+                    model.Overlap("b", "P", "Park", "UmeMap:Park", " 7 ", 1.0),
+                    model.Overlap("a", "P", "Park", "UmeMap:Park", "8", 1.0)]
+        layers = model.affected_layers(overlaps, [], SERVICE)
+        self.assertEqual(layers[0].overlap_count, 2)
+        self.assertEqual(layers[0].area, 3.0)
+
+    def test_hits_without_an_object_id_count_one_each(self):
+        overlaps = [model.Overlap("a", "P", "Park", "UmeMap:Park", "", 1.0),
+                    model.Overlap("b", "P", "Park", "UmeMap:Park", "  ", 1.0),
+                    model.Overlap("a", "P", "Park", "UmeMap:Park", "7", 1.0)]
+        self.assertEqual(model.affected_layers(overlaps, [], SERVICE)[0].overlap_count, 3)
 
     def test_layer_in_project_is_marked_regardless_of_prefix_and_case(self):
         layers = model.affected_layers(self._overlaps(), _existing("fastigheter", None, "Other"), SERVICE)

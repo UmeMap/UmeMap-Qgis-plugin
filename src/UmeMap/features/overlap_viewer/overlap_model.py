@@ -678,6 +678,7 @@ def affected_layers(overlaps: Iterable[Overlap], existing_layers: Iterable[Tuple
     """
     existing = {normalize_type_name(name) for url, name in existing_layers if same_service(url, service_url)}
     accumulators: Dict[str, AffectedLayer] = {}
+    seen_objects: Dict[str, set] = {}
 
     for overlap in overlaps:
         type_key = normalize_type_name(overlap.type_name)
@@ -692,7 +693,11 @@ def affected_layers(overlaps: Iterable[Overlap], existing_layers: Iterable[Tuple
             )
             accumulators[identity] = layer
         layer.writable = layer.writable and overlap.writable
-        layer.overlap_count += 1
+        object_id = overlap.overlapping_feature_id.strip()
+        if not object_id or object_id not in seen_objects.setdefault(identity, set()):
+            layer.overlap_count += 1  # the number of objects: one object can be hit by several edited areas
+        if object_id:
+            seen_objects[identity].add(object_id)
         layer.area += overlap.area
 
     return sorted(accumulators.values(), key=lambda item: item.title.lower())

@@ -152,6 +152,7 @@ def _caption(text: str) -> QLabel:
 
 
 def _muted_label(text: str, tip: str = "") -> QLabel:
+    """A label in the muted text colour, with an optional tooltip."""
     label = QLabel(text)
     label.setObjectName("muted")
     if tip:
@@ -422,8 +423,23 @@ class AffectedLayersDialog(QDialog):
         self._choices_grid.setHorizontalSpacing(SPACING)
         self._choices_grid.setVerticalSpacing(SPACING)
         layout.addLayout(self._choices_grid)
+        layout.addWidget(self._build_lock_note())
         layout.addStretch(1)
         return page
+
+    def _build_lock_note(self) -> QWidget:
+        """A muted line that explains the lock next to a choice; shown only if some layer has one."""
+        self._lock_note = QWidget()
+        layout = QHBoxLayout(self._lock_note)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(SPACING)
+        layout.addWidget(_icon_label("lock", color=self._theme.muted), 0, Qt.AlignmentFlag.AlignTop)
+        text = _muted_label(
+            self._tr("Layers with a lock can not be changed by you, so their areas can not be clipped."))
+        text.setWordWrap(True)
+        layout.addWidget(text, 1)
+        self._lock_note.hide()
+        return self._lock_note
 
     def _build_summary_page(self) -> QWidget:
         page = QWidget()
@@ -533,6 +549,7 @@ class AffectedLayersDialog(QDialog):
                     "You do not have permission to change {0}, so its areas can not be clipped.").format(layer.title))
                 self._choices_grid.addWidget(lock, row, 3)
         self._choices_grid.setColumnStretch(1, 1)
+        self._lock_note.setVisible(any(not layer.writable for layer in self._layers))
 
     def _current_choices(self) -> Dict[str, str]:
         if self._combos:
