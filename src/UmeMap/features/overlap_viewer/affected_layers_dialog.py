@@ -18,7 +18,8 @@ from qgis.PyQt.QtCore import QLocale, QSize, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QListView, QListWidget, QListWidgetItem, QPushButton, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QListView, QListWidget, QListWidgetItem, QPushButton, QScrollArea, QStackedWidget, QStyledItemDelegate,
+    QVBoxLayout, QWidget,
 )
 
 from ...core.wfs_utils import build_wfs_layer_uri
@@ -28,13 +29,15 @@ from .layer_placement import add_below
 from .overlap_model import (
     ACTION_CLIP_MINE, ACTION_CLIP_THEIRS, PART_REMOVE, SPLIT_OWN, AffectedLayer, Overlap, SplitItem, action_description,
     action_explanation, affected_layers, allowed_actions, is_edited_layer, object_count_text, own_layer_count_text,
-    parts_summary, resolve_part_choices, sanitize_choices, save_notice, small_parts_text, split_note,
+    PartChoices, parts_signature, parts_summary, resolve_part_choices, sanitize_choices, save_notice,
+    small_parts_note, small_parts_text, split_note,
 )
 from .parts_widget import PartHighlighter, PartsTable
 from .project_layers import project_wfs_layers
 
 STEP_COUNT = 3
 MARGIN = 12
+MAX_SUMMARY_HEIGHT = 520
 SPACING = 8
 ICON_SIZE = 18
 BADGE_SIZE = 24
@@ -251,6 +254,19 @@ class _StepIndicator(QWidget):
             line.setStyleSheet(f"background: {colour}; border: 0; border-radius: 1px;")
 
 
+class _PageScrollArea(QScrollArea):
+    """A scroll area that is as tall as its content, up to a limit."""
+
+    def __init__(self, max_height: int, parent=None):
+        super().__init__(parent)
+        self._max_height = max_height
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        """The size of the content, at most the limit in height."""
+        content = self.widget().sizeHint() if self.widget() is not None else QSize(0, 0)
+        return QSize(content.width(), min(content.height() + 2 * self.frameWidth(), self._max_height))
+
+
 class AffectedLayersDialog(QDialog):
     """
     Steps through what to do about the overlaps; layers missing from the map can be added.
@@ -258,8 +274,8 @@ class AffectedLayersDialog(QDialog):
     The dialog does not take focus from the map, and is reused: set_overlaps replaces its content
     and goes back to step 1. execute_requested is emitted with the choice per layer (layer identity
     to action), the split choices of the neighbour layers (identity to True if the parts of an area may become
-    separate objects) and the choice per part of the edited areas (object key to the choice of each part, the
-    largest first) when the user clicks Perform; layers that are to be clipped and are not in the map have
+    separate objects) and the choice per part of the edited areas (object key to PartChoices) when the user
+    clicks Perform; layers that are to be clipped and are not in the map have
     been added by then.
     """
 
@@ -284,7 +300,7 @@ class AffectedLayersDialog(QDialog):
         self._split_preview: Optional[Callable[[Dict[str, str]], List[SplitItem]]] = None
         self._split_checks: Dict[str, QCheckBox] = {}
         self._splits: Dict[str, bool] = {}
-        self._part_choices: Dict[str, List[str]] = {}
+        self._part_choices: Dict[str, PartChoices] = {}
         self._part_tables: Dict[str, PartsTable] = {}
         self._part_rows: Dict[str, list] = {}
         self._added_count = 0
@@ -472,15 +488,21 @@ class AffectedLayersDialog(QDialog):
         return self._lock_note
 
     def _build_summary_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
+        """The summary can be long, so it scrolls and the buttons below it stay in view."""
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, SPACING, 0)  # room for the scroll bar
         layout.setSpacing(SPACING)
         self._summary_layout = QVBoxLayout()
         self._summary_layout.setSpacing(SPACING)
         layout.addLayout(self._summary_layout)
         layout.addStretch(1)
-        return page
+        scroll = _PageScrollArea(MAX_SUMMARY_HEIGHT)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        return scroll
 
     def _sections(self) -> List[tuple]:
         """The layers in two groups, the edited layer and the others; a group without layers is left out."""
@@ -753,7 +775,8 @@ class AffectedLayersDialog(QDialog):
             if len(item.objects) > 1:
                 below.append(_muted_label(self._tr("Area {0}").format(number)))
             small = [part.small for part in parts.parts]
-            choices = resolve_part_choices(self._part_choices.get(parts.key), small)
+            areas = [part.area for part in parts.parts]
+            choices = resolve_part_choices(self._part_choices.get(parts.key), small, areas)
             table = PartsTable(parts.parts, choices, self._tr, decimal_point)
             table.changed.connect(self._update_parts_texts)
             table.highlighted.connect(self._highlighter.show)
@@ -770,7 +793,8 @@ class AffectedLayersDialog(QDialog):
         removed_small = 0
         for key, table in self._part_tables.items():
             choices = table.choices()
-            self._part_choices[key] = choices
+            areas = [part.area for part in self._part_rows[key]]
+            self._part_choices[key] = PartChoices(choices, parts_signature(areas))
             all_choices.extend(choices)
             removed_small += sum(1 for part, choice in zip(self._part_rows[key], choices)
                                  if part.small and choice == PART_REMOVE)
@@ -786,7 +810,8 @@ class AffectedLayersDialog(QDialog):
         check.setChecked(self._splits.get(item.scope, True))
         check.toggled.connect(lambda checked, scope=item.scope: self._splits.__setitem__(scope, checked))
         self._split_checks[item.scope] = check
-        return self._info_box_with(_wrapped_label(note), self._check_line(check, check_text))
+        return self._info_box_with(_wrapped_label(note), self._check_line(check, check_text),
+                                   _wrapped_label(small_parts_note(self._tr), "muted"))
 
     @staticmethod
     def _check_line(check: QCheckBox, text: str) -> QWidget:
@@ -837,5 +862,5 @@ class AffectedLayersDialog(QDialog):
                 self._add_to_map(layer)
         self._highlighter.clear()
         splits = {scope: check.isChecked() for scope, check in self._split_checks.items()}
-        parts = {key: table.choices() for key, table in self._part_tables.items()}
+        parts = {key: choice for key, choice in self._part_choices.items() if key in self._part_tables}
         self.execute_requested.emit(choices, splits, parts)

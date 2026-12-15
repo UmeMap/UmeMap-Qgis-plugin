@@ -8,13 +8,23 @@ others become objects of their own or are removed. Pointing at a row or selectin
 
 from typing import Callable, List, Optional
 
-from qgis.core import Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsProject
+from qgis.core import (
+    Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsProject, QgsWkbTypes,
+)
 from qgis.gui import QgsRubberBand
 from qgis.PyQt.QtCore import Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import QAbstractItemView, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem
 
 from .overlap_model import PART_KEEP, PART_OWN, PART_REMOVE, PartRow, format_area, part_label
+
+def _polygon_type():
+    """The polygon geometry type; Qgis.GeometryType only exists from QGIS 3.30."""
+    geometry_type = getattr(Qgis, "GeometryType", None)
+    if geometry_type is not None and hasattr(geometry_type, "Polygon"):
+        return geometry_type.Polygon
+    return QgsWkbTypes.PolygonGeometry
+
 
 ROW_HEIGHT = 34
 HIGHLIGHT_FILL = QColor(0, 160, 30, 90)
@@ -120,7 +130,7 @@ class PartHighlighter:
             shown.transform(QgsCoordinateTransform(
                 source_crs, self._canvas.mapSettings().destinationCrs(), QgsProject.instance()))
         if self._band is None:
-            self._band = QgsRubberBand(self._canvas, Qgis.GeometryType.Polygon)
+            self._band = QgsRubberBand(self._canvas, _polygon_type())
             self._band.setFillColor(HIGHLIGHT_FILL)
             self._band.setStrokeColor(HIGHLIGHT_LINE)
             self._band.setWidth(HIGHLIGHT_WIDTH)
@@ -130,7 +140,7 @@ class PartHighlighter:
         """Remove the highlight from the map."""
         if self._band is None:
             return
-        self._band.reset(Qgis.GeometryType.Polygon)
+        self._band.reset(_polygon_type())
         if self._canvas is not None and self._canvas.scene() is not None:
             self._canvas.scene().removeItem(self._band)
         self._band = None

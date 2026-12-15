@@ -38,7 +38,6 @@ class NeighbourReport:
     empty: int = 0
     split: int = 0
     divided: int = 0  # objects whose parts became separate objects
-    removed_parts: int = 0  # small parts that were removed
     part_sources: Dict[int, str] = field(default_factory=dict)  # new part feature id to the key of its source
     failed: int = 0
     not_found: int = 0
@@ -115,9 +114,7 @@ def _changes(layer: QgsVectorLayer, pk_field: str, by_id: Dict[str, List[str]], 
             report.no_overlap += 1
             continue
 
-        outcome, new_geometry, removed = cut_geometry(geometry, cut, meter, multipart, allow_split)
-        if outcome in (TRIM_OK, TRIM_SPLIT_INTO):
-            report.removed_parts += removed
+        outcome, new_geometry = cut_geometry(geometry, cut, meter, multipart, allow_split)
         if outcome == TRIM_OK:
             changes.append((feature, new_geometry, []))
             report.fids[pk] = feature.id()

@@ -108,8 +108,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "Part {0}": "Del {0}",
         "Own object": "Eget objekt",
         "Remove": "Ta bort",
-        "< 0.1 m2": "< 0,1 m2",
-        "{0} m2": "{0} m2",
+        "< 0.1 m²": "< 0,1 m²",
+        "{0} m²": "{0} m²",
         "Area {0}": "Yta {0}",
         "1 is kept": "1 behålls",
         "{0} are kept": "{0} behålls",
@@ -118,11 +118,12 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "1 is removed": "1 tas bort",
         "{0} are removed": "{0} tas bort",
         "Your area becomes {0} parts: {1}.": "Din yta blir {0} delar: {1}.",
-        "1 small part (under 1 m2 or narrower than 10 cm) is removed.":
-            "1 liten del (under 1 m2 eller smalare än 10 cm) tas bort.",
-        "{0} small parts (under 1 m2 or narrower than 10 cm) are removed.":
-            "{0} små delar (under 1 m2 eller smalare än 10 cm) tas bort.",
-        "Small parts removed: {0}": "Små delar som togs bort: {0}",
+        "1 small part (under 1 m² or narrower than 10 cm) is removed.":
+            "1 liten del (under 1 m² eller smalare än 10 cm) tas bort.",
+        "{0} small parts (under 1 m² or narrower than 10 cm) are removed.":
+            "{0} små delar (under 1 m² eller smalare än 10 cm) tas bort.",
+        "Small parts (under 1 m² or narrower than 10 cm) are removed.":
+            "Små delar (under 1 m² eller smalare än 10 cm) tas bort.",
         "{0} allows only one area per object. Areas that become several parts can be split.":
             "{0} tillåter bara en yta per objekt. Ytor som blir flera delar kan delas upp.",
         "Split areas that become several parts into several objects with the same data":

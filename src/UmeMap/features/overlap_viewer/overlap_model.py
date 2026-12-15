@@ -144,8 +144,17 @@ def fields_to_copy(field_names: Iterable[str]) -> List[str]:
 
 
 def small_part_shrink(crs_is_geographic: bool) -> float:
-    """The distance to shrink a part by to see if it is narrower than 10 cm, in the units of the CRS."""
+    """
+    The distance to shrink a part by to see if it is narrower than 10 cm, in the units of the CRS.
+
+    UmeMap layers are projected; the conversion for a geographic CRS is approximate.
+    """
     return SMALL_PART_HALF_WIDTH / METERS_PER_DEGREE if crs_is_geographic else SMALL_PART_HALF_WIDTH
+
+
+def part_survives_shrink(shrunk_is_null: bool, shrunk_is_empty: bool) -> bool:
+    """True if a part is still there after being shrunk; a failed shrink (null) counts as surviving, so it is kept."""
+    return shrunk_is_null or not shrunk_is_empty
 
 
 def is_small_part(area: float, survives_shrink: bool) -> bool:
@@ -173,14 +182,32 @@ def default_part_choices(small: Sequence[bool]) -> List[str]:
             for index, is_small in enumerate(small)]
 
 
-def resolve_part_choices(given: Optional[Sequence[str]], small: Sequence[bool]) -> List[str]:
-    """The choices the user made if they fit the parts, otherwise the default choices; the first part always stays."""
+@dataclass
+class PartChoices:
+    """The choice per part of one object, the largest part first, with the areas the choices were made for."""
+    choices: List[str]
+    signature: Tuple[int, ...]
+
+
+def parts_signature(areas: Sequence[float]) -> Tuple[int, ...]:
+    """The areas rounded to 0.1 m2, to tell if the parts are the same ones as when the choices were made."""
+    return tuple(round(area * 10) for area in areas)
+
+
+def resolve_part_choices(given: Optional[PartChoices], small: Sequence[bool], areas: Sequence[float]) -> List[str]:
+    """
+    The choices the user made if they are for these parts, otherwise the default choices.
+
+    The first part always stays. Choices made for other parts, with other areas, are not used: they would
+    hit another part.
+    """
     defaults = default_part_choices(small)
-    valid = given is not None and len(given) == len(defaults) and all(
-        choice in (PART_OWN, PART_REMOVE) for choice in given[1:])
+    valid = (given is not None and len(given.choices) == len(defaults)
+             and given.signature == parts_signature(areas)
+             and all(choice in (PART_OWN, PART_REMOVE) for choice in given.choices[1:]))
     if not valid:
         return defaults
-    return [PART_KEEP] + list(given[1:])
+    return [PART_KEEP] + list(given.choices[1:])
 
 
 def count_part_choices(choices: Iterable[str]) -> Tuple[int, int, int]:
@@ -206,15 +233,20 @@ def parts_summary(choices: Sequence[str], tr: Callable[[str], str]) -> str:
 def small_parts_text(count: int, tr: Callable[[str], str]) -> str:
     """The note that small parts are removed."""
     if count == 1:
-        return tr("1 small part (under 1 m2 or narrower than 10 cm) is removed.")
-    return tr("{0} small parts (under 1 m2 or narrower than 10 cm) are removed.").format(count)
+        return tr("1 small part (under 1 m\u00b2 or narrower than 10 cm) is removed.")
+    return tr("{0} small parts (under 1 m\u00b2 or narrower than 10 cm) are removed.").format(count)
+
+
+def small_parts_note(tr: Callable[[str], str]) -> str:
+    """The note under the choice for a neighbour layer: its small parts are removed."""
+    return tr("Small parts (under 1 m\u00b2 or narrower than 10 cm) are removed.")
 
 
 def format_area(area: float, tr: Callable[[str], str], decimal_point: str = ".") -> str:
-    """An area in m2 with one decimal, or "< 0.1 m2" for a very small one."""
+    """An area in square metres with one decimal, or "< 0.1" for a very small one."""
     if area < 0.05:
-        return tr("< 0.1 m2").replace(".", decimal_point)
-    return tr("{0} m2").format(f"{area:.1f}".replace(".", decimal_point))
+        return tr("< 0.1 m\u00b2").replace(".", decimal_point)
+    return tr("{0} m\u00b2").format(f"{area:.1f}".replace(".", decimal_point))
 
 
 def part_label(index: int, tr: Callable[[str], str]) -> str:

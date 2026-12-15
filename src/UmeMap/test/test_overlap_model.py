@@ -515,16 +515,38 @@ class SmallPartTests(unittest.TestCase):
         self.assertEqual(model.kept_parts([True, True]), [0])
         self.assertEqual(model.kept_parts([]), [])
 
+    @staticmethod
+    def _made_for(choices, areas):
+        return model.PartChoices(choices, model.parts_signature(areas))
+
     def test_choices_that_fit_are_used_and_the_first_part_always_stays(self):
-        given = [model.PART_REMOVE, model.PART_OWN]
-        self.assertEqual(model.resolve_part_choices(given, [False, False]), [model.PART_KEEP, model.PART_OWN])
+        areas = [50.0, 20.0]
+        given = self._made_for([model.PART_REMOVE, model.PART_OWN], areas)
+        self.assertEqual(model.resolve_part_choices(given, [False, False], areas), [model.PART_KEEP, model.PART_OWN])
 
     def test_choices_that_do_not_fit_give_the_defaults(self):
-        small = [False, True]
+        small, areas = [False, True], [50.0, 0.5]
         defaults = model.default_part_choices(small)
-        self.assertEqual(model.resolve_part_choices(None, small), defaults)
-        self.assertEqual(model.resolve_part_choices([model.PART_KEEP], small), defaults)
-        self.assertEqual(model.resolve_part_choices([model.PART_KEEP, "other", model.PART_OWN], small), defaults)
+        self.assertEqual(model.resolve_part_choices(None, small, areas), defaults)
+        self.assertEqual(model.resolve_part_choices(self._made_for([model.PART_KEEP], areas[:1]), small, areas),
+                         defaults)
+        other = self._made_for([model.PART_KEEP, "other"], areas)
+        self.assertEqual(model.resolve_part_choices(other, small, areas), defaults)
+
+    def test_choices_made_for_other_areas_give_the_defaults(self):
+        small = [False, False]
+        given = self._made_for([model.PART_KEEP, model.PART_REMOVE], [50.0, 20.0])
+        self.assertEqual(model.resolve_part_choices(given, small, [50.0, 31.0]), model.default_part_choices(small))
+
+    def test_signature_ignores_differences_below_a_twentieth_of_a_square_metre(self):
+        self.assertEqual(model.parts_signature([12.341, 3.0]), model.parts_signature([12.343, 3.0]))
+        self.assertNotEqual(model.parts_signature([12.3]), model.parts_signature([12.5]))
+
+    def test_a_failed_shrink_does_not_make_a_part_small(self):
+        self.assertTrue(model.part_survives_shrink(True, False))
+        self.assertTrue(model.part_survives_shrink(True, True))
+        self.assertTrue(model.part_survives_shrink(False, False))
+        self.assertFalse(model.part_survives_shrink(False, True))
 
     def test_counts(self):
         self.assertEqual(model.count_part_choices([model.PART_KEEP, model.PART_OWN, model.PART_REMOVE,
@@ -540,15 +562,16 @@ class SmallPartTests(unittest.TestCase):
 
     def test_small_parts_text(self):
         tr = lambda text: text  # noqa: E731
-        self.assertEqual(model.small_parts_text(1, tr), "1 small part (under 1 m2 or narrower than 10 cm) is removed.")
+        self.assertEqual(model.small_parts_text(1, tr),
+                         "1 small part (under 1 m\u00b2 or narrower than 10 cm) is removed.")
         self.assertEqual(model.small_parts_text(3, tr),
-                         "3 small parts (under 1 m2 or narrower than 10 cm) are removed.")
+                         "3 small parts (under 1 m\u00b2 or narrower than 10 cm) are removed.")
 
     def test_area_text(self):
         tr = lambda text: text  # noqa: E731
-        self.assertEqual(model.format_area(12.345, tr), "12.3 m2")
-        self.assertEqual(model.format_area(12.345, tr, ","), "12,3 m2")
-        self.assertEqual(model.format_area(0.04, tr, ","), "< 0,1 m2")
+        self.assertEqual(model.format_area(12.345, tr), "12.3 m\u00b2")
+        self.assertEqual(model.format_area(12.345, tr, ","), "12,3 m\u00b2")
+        self.assertEqual(model.format_area(0.04, tr, ","), "< 0,1 m\u00b2")
 
     def test_the_first_part_is_the_one_that_stays(self):
         tr = lambda text: text  # noqa: E731

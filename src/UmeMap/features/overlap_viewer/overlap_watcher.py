@@ -486,7 +486,7 @@ class OverlapWatcher:
         Clip the neighbour layers, then the edited area, and check again. Returns what could not be done.
 
         :param splits: Neighbour layer identity to whether parts of its areas may become separate objects
-        :param parts: Key of an edited object to the choice per part, the largest part first
+        :param parts: Key of an edited object to its PartChoices
         """
         layer_id = layer.id()
         wfs_url, type_name = parse_wfs_data_source(layer)
@@ -549,10 +549,6 @@ class OverlapWatcher:
         finally:
             if neighbour is not None:
                 self._suppressed.discard(neighbour.id())
-        if report.removed_parts:
-            self._iface.messageBar().pushMessage(
-                step.title, self._tr("Small parts removed: {0}").format(report.removed_parts),
-                Qgis.MessageLevel.Info)
         return self._neighbour_problems(report)
 
     def _neighbour_problems(self, report: NeighbourReport) -> List[str]:

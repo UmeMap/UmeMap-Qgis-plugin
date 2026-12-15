@@ -18,8 +18,8 @@ from qgis.core import (
 
 from .overlap_model import (
     MIN_SLIVER_AREA, PART_OWN, TRIM_FAILED, TRIM_OK, TRIM_SPLIT_INTO, ObjectParts, Overlap,
-    PartRow, TrimTarget, decide_trim, fields_to_copy, geojson_to_wkt, is_small_part, kept_parts, part_order,
-    polygonal_geometry, read_feature_id, resolve_part_choices, small_part_shrink,
+    PartChoices, PartRow, TrimTarget, decide_trim, fields_to_copy, geojson_to_wkt, is_small_part, kept_parts,
+    part_order, part_survives_shrink, polygonal_geometry, read_feature_id, resolve_part_choices, small_part_shrink,
 )
 
 
@@ -30,7 +30,6 @@ class TrimReport:
     empty: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)
     divided: Dict[str, int] = field(default_factory=dict)  # key to the number of objects its parts became
-    removed_parts: int = 0  # parts that were removed, because the user chose it or because they are small
     part_sources: Dict[int, str] = field(default_factory=dict)  # new part feature id to the key of its source
 
     @property
@@ -41,7 +40,7 @@ class TrimReport:
 
 def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text: str,
                   skipped: Optional[List[str]] = None,
-                  part_choices: Optional[Dict[str, List[str]]] = None) -> TrimReport:
+                  part_choices: Optional[Dict[str, PartChoices]] = None) -> TrimReport:
     """
     Cut the overlaps off the objects, in one edit command.
 
@@ -100,7 +99,7 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
 
 
 def _trimmed_geometry(layer: QgsVectorLayer, target: TrimTarget, area_meter: QgsDistanceArea, multipart: bool,
-                      report: TrimReport, choices: Optional[List[str]]
+                      report: TrimReport, choices: Optional[PartChoices]
                       ) -> Optional[Tuple[QgsGeometry, List[QgsGeometry]]]:
     """The new geometry of an object and the extra parts that become new objects; None if it is left as it is."""
     feature = layer.getFeature(target.fid)
@@ -118,8 +117,7 @@ def _trimmed_geometry(layer: QgsVectorLayer, target: TrimTarget, area_meter: Qgs
         return parts[0], []
 
     ranked = rank_parts(parts, area_meter)
-    resolved = resolve_part_choices(choices, [part.small for part in ranked])
-    report.removed_parts += sum(1 for choice in resolved[1:] if choice != PART_OWN)
+    resolved = resolve_part_choices(choices, [part.small for part in ranked], [part.area for part in ranked])
     extra = [part.geometry for part, choice in zip(ranked[1:], resolved[1:]) if choice == PART_OWN]
     return ranked[0].geometry, extra
 
@@ -139,7 +137,8 @@ def rank_parts(parts: List[QgsGeometry], area_meter: QgsDistanceArea) -> List[Ra
     ranked = []
     for index in part_order(areas):
         shrunk = parts[index].buffer(-shrink, 4)
-        ranked.append(RankedPart(parts[index], areas[index], is_small_part(areas[index], not shrunk.isEmpty())))
+        survives = part_survives_shrink(shrunk.isNull(), shrunk.isEmpty())
+        ranked.append(RankedPart(parts[index], areas[index], is_small_part(areas[index], survives)))
     return ranked
 
 
@@ -156,26 +155,23 @@ def cut_geometry(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry], ar
     :param area_meter: Measures the areas of the parts
     :param multipart: True if the layer holds multipart geometries
     :param allow_split: True if several parts in a single-part layer may become separate objects
-    :return: (TRIM_OK, new geometry, number of small parts removed), (TRIM_SPLIT_INTO, list of the parts, removed),
-        or (TRIM_EMPTY / TRIM_SPLIT / TRIM_FAILED, None, 0)
+    :return: (TRIM_OK, new geometry), (TRIM_SPLIT_INTO, list of the parts, the largest first),
+        or (TRIM_EMPTY / TRIM_SPLIT / TRIM_FAILED, None)
     """
     parts = cut_parts(geometry, cut, area_meter)
     if parts is None:
-        return TRIM_FAILED, None, 0
+        return TRIM_FAILED, None
 
-    removed = 0
     if not multipart and len(parts) > 1:
         ranked = rank_parts(parts, area_meter)
-        kept = kept_parts([part.small for part in ranked])
-        removed = len(ranked) - len(kept)
-        parts = [ranked[index].geometry for index in kept]
+        parts = [ranked[index].geometry for index in kept_parts([part.small for part in ranked])]
 
     outcome = decide_trim(len(parts), multipart, allow_split)
     if outcome == TRIM_SPLIT_INTO:
-        return outcome, parts, removed
+        return outcome, parts
     if outcome != TRIM_OK:
-        return outcome, None, 0
-    return TRIM_OK, QgsGeometry.collectGeometry(parts) if multipart else parts[0], removed
+        return outcome, None
+    return TRIM_OK, QgsGeometry.collectGeometry(parts) if multipart else parts[0]
 
 
 def cut_parts(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry],
