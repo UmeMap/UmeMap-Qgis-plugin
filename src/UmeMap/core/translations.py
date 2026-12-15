@@ -115,9 +115,18 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "the plugin cannot find the id column, so the areas here cannot be clipped":
             "pluginet hittar inte id-kolumnen, så ytorna här kan inte klippas",
         "could not start editing": "kunde inte starta redigering",
-        "in the map": "finns i kartan",
+        "In the map": "I kartan",
+        "The layer is already in the map": "Lagret finns redan i kartan",
+        "1 object": "1 objekt",
+        "{0} objects": "{0} objekt",
+        "Number of objects in the layer that your area overlaps":
+            "Antal objekt i lagret som din yta överlappar",
+        "You do not have permission to change {0}, so its areas can not be clipped.":
+            "Du har inte behörighet att ändra {0}, så dess ytor kan inte klippas.",
+        "You do not have permission to read the layer, so it can not be added to the map.":
+            "Du har inte behörighet att läsa lagret, så det kan inte läggas till i kartan.",
         "Add to map": "Lägg till i kartan",
-        "no permission": "ingen behörighet",
+        "No permission": "Ingen behörighet",
         "Close": "Stäng",
     },
 }

@@ -26,7 +26,7 @@ from .icons import material_icon, material_pixmap
 from .layer_placement import add_below
 from .overlap_model import (
     ACTION_CLIP_MINE, ACTION_CLIP_THEIRS, AffectedLayer, Overlap, action_description, affected_layers,
-    allowed_actions, sanitize_choices, save_notice,
+    allowed_actions, object_count_text, sanitize_choices, save_notice,
 )
 from .project_layers import project_wfs_layers
 
@@ -110,8 +110,6 @@ def _stylesheet(theme: _Theme) -> str:
 {d} QFrame#warning {{ background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.55);
     border-radius: 8px; }}
 {d} QFrame#iconChip {{ background: {theme.tint}; border: 0; border-radius: 6px; }}
-{d} QLabel#chip {{ background: {ACCENT}; color: #ffffff; border-radius: 8px; padding: 0 6px;
-    font-size: 8pt; font-weight: 700; }}
 {d} QLabel#name {{ font-weight: 700; background: transparent; }}
 {d} QLabel#muted {{ color: {theme.muted_css}; background: transparent; }}
 {d} QLabel#caption {{ color: {theme.muted_css}; font-size: 8pt; font-weight: 600; }}
@@ -153,18 +151,16 @@ def _caption(text: str) -> QLabel:
     return label
 
 
-def _chip(count: int) -> QLabel:
-    """A green pill with a number."""
-    label = QLabel(str(count))
-    label.setObjectName("chip")
-    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    label.setFixedHeight(16)
-    label.setMinimumWidth(16)
+def _muted_label(text: str, tip: str = "") -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("muted")
+    if tip:
+        label.setToolTip(tip)
     return label
 
 
-def _layer_name(layer: AffectedLayer) -> QWidget:
-    """The name of a layer with the number of overlaps in a pill after it."""
+def _layer_name(layer: AffectedLayer, tr: Callable[[str], str]) -> QWidget:
+    """The name of a layer with the number of overlapped objects after it, in muted text."""
     widget = QWidget()
     layout = QHBoxLayout(widget)
     layout.setContentsMargins(0, 0, 0, 0)
@@ -172,7 +168,8 @@ def _layer_name(layer: AffectedLayer) -> QWidget:
     title = QLabel(layer.title)
     title.setTextFormat(Qt.TextFormat.PlainText)
     layout.addWidget(title)
-    layout.addWidget(_chip(layer.overlap_count))
+    layout.addWidget(_muted_label(object_count_text(layer.overlap_count, tr),
+                                  tr("Number of objects in the layer that your area overlaps")))
     layout.addStretch(1)
     return widget
 
@@ -469,13 +466,15 @@ class AffectedLayersDialog(QDialog):
             slot_layout.addWidget(check)
         layout.addWidget(slot)
         layout.addWidget(_icon_label("layers"))
-        layout.addWidget(_layer_name(layer), 1)
+        layout.addWidget(_layer_name(layer, self._tr), 1)
         if layer.in_map:
-            layout.addWidget(_icon_label("check", tip=self._tr("in the map"), color=self._theme.accent_text))
+            tip = self._tr("The layer is already in the map")
+            layout.addWidget(_muted_label(self._tr("In the map"), tip))
+            layout.addWidget(_icon_label("check", tip=tip, color=self._theme.accent_text))
         elif not layer.addable:
-            layout.addWidget(_icon_label("lock", tip=self._tr("no permission"), color=self._theme.muted))
-        else:
-            layout.addSpacing(ICON_SIZE)
+            tip = self._tr("You do not have permission to read the layer, so it can not be added to the map.")
+            layout.addWidget(_muted_label(self._tr("No permission"), tip))
+            layout.addWidget(_icon_label("lock", tip=tip, color=self._theme.muted))
         return row
 
     def _add_checked_layers(self) -> None:
@@ -527,8 +526,12 @@ class AffectedLayersDialog(QDialog):
             combo.setCurrentIndex(max(0, combo.findData(chosen[layer.identity])))
             self._combos[layer.identity] = combo
             self._choices_grid.addWidget(_icon_label("layers"), row, 0)
-            self._choices_grid.addWidget(_layer_name(layer), row, 1)
+            self._choices_grid.addWidget(_layer_name(layer, self._tr), row, 1)
             self._choices_grid.addWidget(combo, row, 2)
+            if not layer.writable:
+                lock = _icon_label("lock", color=self._theme.muted, tip=self._tr(
+                    "You do not have permission to change {0}, so its areas can not be clipped.").format(layer.title))
+                self._choices_grid.addWidget(lock, row, 3)
         self._choices_grid.setColumnStretch(1, 1)
 
     def _current_choices(self) -> Dict[str, str]:

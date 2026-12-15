@@ -69,6 +69,7 @@ class Overlap:
     overlapping_feature_id: str
     area: float
     geometry: Optional[Dict[str, Any]] = None
+    writable: bool = False  # the user may change the objects of the overlapped layer
 
 
 @dataclass
@@ -79,6 +80,7 @@ class AffectedLayer:
     overlap_count: int = 0
     area: float = 0.0
     in_map: bool = False
+    writable: bool = False  # the user may change the objects of the layer
 
     @property
     def identity(self) -> str:
@@ -469,6 +471,7 @@ def parse_overlap_response(content: bytes) -> List[Overlap]:
             overlapping_feature_id=_text(properties.get("overlappingFeatureId")),
             area=_number(properties.get("area")),
             geometry=geometry if isinstance(geometry, dict) else None,
+            writable=properties.get("writable") is True,
         ))
     return overlaps
 
@@ -499,15 +502,16 @@ def allowed_actions(layer: AffectedLayer, edited_type_name: str = "") -> List[st
     """
     The choices offered for an affected layer.
 
-    The areas of a layer can only be clipped if the user may read it (the server named it), and
-    never in the edited layer itself.
+    The areas of a layer can only be clipped if the user may read it (the server named it) and write
+    to it, and never in the edited layer itself.
 
     :param layer: The affected layer
     :param edited_type_name: WFS type name of the edited layer
     :return: Actions, the default first
     """
     actions = [ACTION_CLIP_MINE]
-    if layer.type_name and normalize_type_name(layer.type_name) != normalize_type_name(edited_type_name):
+    if (layer.writable and layer.type_name
+            and normalize_type_name(layer.type_name) != normalize_type_name(edited_type_name)):
         actions.append(ACTION_CLIP_THEIRS)
     actions.append(ACTION_NOTHING)
     return actions
@@ -619,6 +623,11 @@ def pick_pk_field(field_names: Iterable[str]) -> Optional[str]:
     return None
 
 
+def object_count_text(count: int, tr: Callable[[str], str]) -> str:
+    """The number of overlapped objects in a layer as text, e.g. "2 objects"."""
+    return tr("1 object") if count == 1 else tr("{0} objects").format(count)
+
+
 def action_description(layer: AffectedLayer, action: str, tr: Callable[[str], str]) -> str:
     """The text of the summary step for one layer: what will happen to it, without the name of the layer."""
     if action == ACTION_CLIP_MINE:
@@ -679,8 +688,10 @@ def affected_layers(overlaps: Iterable[Overlap], existing_layers: Iterable[Tuple
                 title=overlap.layer_title or overlap.type_name,
                 type_name=overlap.type_name,
                 in_map=bool(type_key) and type_key in existing,
+                writable=overlap.writable,
             )
             accumulators[identity] = layer
+        layer.writable = layer.writable and overlap.writable
         layer.overlap_count += 1
         layer.area += overlap.area
 

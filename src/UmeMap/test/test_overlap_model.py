@@ -28,13 +28,14 @@ def _response(*features) -> bytes:
     return json.dumps({"type": "FeatureCollection", "features": list(features)}).encode("utf-8")
 
 
-def _feature(type_name="UmeMap:Fastigheter", title="Fastigheter", key="new:-1", area=2.5, geometry=SQUARE):
+def _feature(type_name="UmeMap:Fastigheter", title="Fastigheter", key="new:-1", area=2.5, geometry=SQUARE,
+             **extra):
     return {
         "type": "Feature",
         "geometry": geometry,
         "properties": {
             "key": key, "layerCode": "FAST", "layerTitle": title, "typeName": type_name,
-            "overlappingFeatureId": "42", "area": area,
+            "overlappingFeatureId": "42", "area": area, **extra,
         },
     }
 
@@ -79,6 +80,15 @@ class ParseResponseTests(unittest.TestCase):
         self.assertEqual(overlap.overlapping_feature_id, "42")
         self.assertEqual(overlap.area, 2.5)
         self.assertEqual(overlap.geometry, SQUARE)
+
+    def test_writable_is_read_and_fails_closed(self):
+        def writable(**extra):
+            return model.parse_overlap_response(_response(_feature(**extra)))[0].writable
+        self.assertTrue(writable(writable=True))
+        self.assertFalse(writable(writable=False))
+        self.assertFalse(writable())
+        for value in ("true", 1, None, "yes", [True]):
+            self.assertFalse(writable(writable=value), value)
 
     def test_missing_geometry_and_properties_are_tolerated(self):
         overlaps = model.parse_overlap_response(_response({"type": "Feature", "geometry": None}))
@@ -269,8 +279,8 @@ class PlanTrimTests(unittest.TestCase):
         self.assertEqual([(key, fid, len(overlaps)) for key, fid, overlaps in objects], [("a", -1, 2)])
 
 
-def _layer(title, type_name, in_map=False):
-    return model.AffectedLayer(title=title, type_name=type_name, overlap_count=1, in_map=in_map)
+def _layer(title, type_name, in_map=False, writable=True):
+    return model.AffectedLayer(title=title, type_name=type_name, overlap_count=1, in_map=in_map, writable=writable)
 
 
 def _ov(title, type_name, key="new:-1", feature_id="42", area=1.0):
@@ -284,6 +294,15 @@ class ChoiceTests(unittest.TestCase):
         actions = model.allowed_actions(_layer("Park", "UmeMap:Park"), self.EDITED)
         self.assertEqual(actions[0], model.ACTION_CLIP_MINE)
         self.assertEqual(actions, [model.ACTION_CLIP_MINE, model.ACTION_CLIP_THEIRS, model.ACTION_NOTHING])
+
+    def test_layer_the_user_cannot_write_to_cannot_be_clipped(self):
+        actions = model.allowed_actions(_layer("Park", "UmeMap:Park", writable=False), self.EDITED)
+        self.assertEqual(actions, [model.ACTION_CLIP_MINE, model.ACTION_NOTHING])
+
+    def test_a_choice_to_clip_a_layer_that_is_not_writable_becomes_the_default(self):
+        park = _layer("Park", "UmeMap:Park", writable=False)
+        chosen = model.sanitize_choices([park], {park.identity: model.ACTION_CLIP_THEIRS}, self.EDITED)
+        self.assertEqual(chosen, {park.identity: model.ACTION_CLIP_MINE})
 
     def test_layer_without_permission_cannot_be_clipped(self):
         actions = model.allowed_actions(_layer("Dolt", ""), self.EDITED)
@@ -374,6 +393,36 @@ class NeighbourTests(unittest.TestCase):
         self.assertEqual(model.pick_pk_field(["namn", "GML_ID", "wktid"]), "GML_ID")
         self.assertEqual(model.pick_pk_field(["namn", "WktId"]), "WktId")
         self.assertIsNone(model.pick_pk_field(["namn"]))
+
+
+class WritableLayerTests(unittest.TestCase):
+    @staticmethod
+    def _overlap(feature_id, writable):
+        overlap = _ov("Park", "UmeMap:Park", feature_id=feature_id)
+        overlap.writable = writable
+        return overlap
+
+    def test_layer_is_writable_when_every_hit_says_so(self):
+        layers = model.affected_layers([self._overlap("1", True), self._overlap("2", True)], [], SERVICE)
+        self.assertTrue(layers[0].writable)
+
+    def test_layer_is_not_writable_if_any_hit_does_not_say_so(self):
+        layers = model.affected_layers([self._overlap("1", True), self._overlap("2", False)], [], SERVICE)
+        self.assertFalse(layers[0].writable)
+        layers = model.affected_layers([self._overlap("1", False), self._overlap("2", True)], [], SERVICE)
+        self.assertFalse(layers[0].writable)
+
+
+class ObjectCountTextTests(unittest.TestCase):
+    def test_one_object_and_several(self):
+        tr = lambda text: text
+        self.assertEqual(model.object_count_text(1, tr), "1 object")
+        self.assertEqual(model.object_count_text(2, tr), "2 objects")
+        self.assertEqual(model.object_count_text(0, tr), "0 objects")
+
+    def test_goes_through_the_translation_function(self):
+        self.assertEqual(model.object_count_text(3, lambda text: {"{0} objects": "{0} objekt"}.get(text, text)),
+                         "3 objekt")
 
 
 class SummaryTests(unittest.TestCase):
