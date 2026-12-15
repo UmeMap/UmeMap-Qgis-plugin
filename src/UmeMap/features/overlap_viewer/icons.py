@@ -66,13 +66,14 @@ def material_pixmap(name: str, size: int = 16, role: QPalette.ColorRole = QPalet
 
 
 def material_icon(name: str, role: QPalette.ColorRole = QPalette.ColorRole.WindowText,
-                  color: Optional[QColor] = None) -> QIcon:
+                  color: Optional[QColor] = None, selected_color: Optional[QColor] = None) -> QIcon:
     """
     An icon in the colour of the palette, with a dimmed version for disabled widgets.
 
     :param name: File name of the icon without extension
     :param role: Palette role that gives the colour
     :param color: Colour to use instead of the palette role; the disabled version is half transparent
+    :param selected_color: Colour for selected and hovered items, e.g. white on a green selection
     """
     icon = QIcon()
     normal = color if color is not None else _color(role)
@@ -84,4 +85,7 @@ def material_icon(name: str, role: QPalette.ColorRole = QPalette.ColorRole.Windo
     for size in ICON_SIZES:
         icon.addPixmap(_render(name, normal, size), QIcon.Mode.Normal)
         icon.addPixmap(_render(name, disabled, size), QIcon.Mode.Disabled)
+        if selected_color is not None:
+            for mode in (QIcon.Mode.Selected, QIcon.Mode.Active):
+                icon.addPixmap(_render(name, selected_color, size), mode)
     return icon

@@ -17,7 +17,7 @@ from qgis.PyQt.QtCore import QSize, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QListView, QListWidget, QListWidgetItem, QPushButton, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from ...core.wfs_utils import build_wfs_layer_uri
@@ -94,8 +94,15 @@ def _stylesheet(theme: _Theme) -> str:
 {d} QComboBox {{ background: palette(base); border: 1px solid {theme.border}; border-radius: 8px;
     padding: 5px 8px; min-height: 20px; }}
 {d} QComboBox:focus, {d} QComboBox:on {{ border: 1px solid {ACCENT_HOVER}; }}
-{d} QComboBox QAbstractItemView {{ border: 1px solid {theme.border}; selection-background-color: {ACCENT};
-    selection-color: #ffffff; outline: 0; }}
+{d} QComboBox QAbstractItemView {{ background: palette(base); color: palette(text);
+    border: 1px solid {theme.border}; selection-background-color: {ACCENT}; selection-color: #ffffff;
+    outline: 0; padding: 2px; }}
+{d} QComboBox QAbstractItemView::item {{ background: transparent; color: palette(text); padding: 4px 8px;
+    min-height: 22px; border-radius: 6px; }}
+{d} QComboBox QAbstractItemView::item:hover, {d} QComboBox QAbstractItemView::item:selected {{
+    background: {ACCENT}; color: #ffffff; }}
+{d} QListWidget#layerList::item, {d} QListWidget#layerList::item:hover, {d} QListWidget#layerList::item:selected {{
+    background: transparent; }}
 {d} QListWidget#layerList {{ background: palette(base); border: 1px solid {theme.soft_border};
     border-radius: 8px; outline: 0; }}
 {d} QFrame#card {{ background: palette(base); border: 1px solid {theme.soft_border}; border-radius: 8px; }}
@@ -510,8 +517,13 @@ class AffectedLayersDialog(QDialog):
         for row, layer in enumerate(self._layers, start=1):
             combo = QComboBox()
             combo.setMinimumWidth(COMBO_MIN_WIDTH)
+            # A plain list view with the styled delegate, so the style sheet paints the rows on every platform
+            view = QListView()
+            view.setItemDelegate(QStyledItemDelegate(view))
+            combo.setView(view)
             for action in allowed_actions(layer, self._edited_type_name):
-                combo.addItem(material_icon(_action_icon_name(action)), self._action_text(action, layer), action)
+                icon = material_icon(_action_icon_name(action), selected_color=QColor("#ffffff"))
+                combo.addItem(icon, self._action_text(action, layer), action)
             combo.setCurrentIndex(max(0, combo.findData(chosen[layer.identity])))
             self._combos[layer.identity] = combo
             self._choices_grid.addWidget(_icon_label("layers"), row, 0)
