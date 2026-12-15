@@ -459,9 +459,6 @@ class SplitTests(unittest.TestCase):
     def test_values_to_write_leaves_out_values_that_did_not_change(self):
         self.assertEqual(model.values_to_write({2: 10.0, 4: 5.0}, {2: 10.0, 4: 6.5}), {4: 6.5})
 
-    def test_values_to_write_keeps_a_value_that_had_no_old_one(self):
-        self.assertEqual(model.values_to_write({}, {3: 1.0}), {3: 1.0})
-
     def test_values_to_write_gives_nothing_for_a_field_whose_expression_failed(self):
         self.assertEqual(model.values_to_write({2: 10.0}, {}), {})
 

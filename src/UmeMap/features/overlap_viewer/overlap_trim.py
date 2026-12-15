@@ -61,7 +61,6 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
     multipart = QgsWkbTypes.isMultiType(layer.wkbType())
     area_meter = area_meter_for(layer)
     changes = []
-    recalculated = geometry_default_fields(layer)
 
     for target in targets:
         result = _trimmed_geometry(layer, target, area_meter, multipart, report, (part_choices or {}).get(target.key))
@@ -71,6 +70,7 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
     if not changes:
         return report
 
+    recalculated = geometry_default_fields(layer)
     layer.beginEditCommand(command_text)
     completed = False
     parts_lost = False
@@ -80,9 +80,10 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
                 report.failed.append(target.key)
                 continue
             report.trimmed.append(target.key)
-            recalculate_changed_object(layer, target.fid, geometry, recalculated)
+            source = layer.getFeature(target.fid)
+            recalculate_changed_object(layer, source, geometry, recalculated)
             if extra_parts:
-                added = add_part_features(layer, layer.getFeature(target.fid), extra_parts, report.part_sources)
+                added = add_part_features(layer, source, extra_parts, report.part_sources, recalculated)
                 if added < len(extra_parts):
                     parts_lost = True
                     break
@@ -189,7 +190,7 @@ def cut_parts(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry],
 
 
 def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[QgsGeometry],
-                      sources: Optional[Dict[int, str]] = None) -> int:
+                      sources: Optional[Dict[int, str]] = None, recalculated: Optional[List[int]] = None) -> int:
     """
     Add one new object per part, with a copy of every attribute of the source object but the primary key.
 
@@ -200,12 +201,14 @@ def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[Qgs
     instead of the copied one.
 
     :param sources: Receives the feature id of each new part with the primary key of the source object
+    :param recalculated: The fields to recalculate, from geometry_default_fields; found here if not given
     :return: How many objects were added
     """
     fields = layer.fields()
     copied = set(fields_to_copy(fields.names()))
     source_key = read_feature_id({name: source[name] for name in fields.names()})
-    recalculated = geometry_default_fields(layer)
+    if recalculated is None:
+        recalculated = geometry_default_fields(layer)
     added = 0
     for part in parts:
         feature = QgsFeature(fields)

@@ -156,8 +156,8 @@ def default_expression_fields(field_names: Sequence[str], expressions: Sequence[
 
 
 def values_to_write(old: Mapping[int, Any], new: Mapping[int, Any]) -> Dict[int, Any]:
-    """The recalculated values that differ from the old ones, by field index."""
-    return {index: value for index, value in new.items() if index not in old or old[index] != value}
+    """The recalculated values that differ from the old ones, by field index; every field in new is also in old."""
+    return {index: value for index, value in new.items() if old[index] != value}
 
 
 def with_recalculated(values: Sequence[Any], recalculated: Mapping[int, Any]) -> List[Any]:

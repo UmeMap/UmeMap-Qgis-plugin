@@ -206,9 +206,9 @@ def _apply(layer: QgsVectorLayer, changes: list, was_editable: bool, command_tex
                 report.failed += 1
                 continue
             changed += 1
-            recalculate_changed_object(layer, feature.id(), geometry, recalculated)
+            recalculate_changed_object(layer, feature, geometry, recalculated)
             if extra_parts:
-                if add_part_features(layer, feature, extra_parts, report.part_sources) < len(extra_parts):
+                if add_part_features(layer, feature, extra_parts, report.part_sources, recalculated) < len(extra_parts):
                     # A part is missing: revert everything in the layer rather than leave an area incomplete
                     layer.destroyEditCommand()
                     report.failed += len(changes)
