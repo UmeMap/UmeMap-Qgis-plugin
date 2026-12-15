@@ -4,8 +4,9 @@ Affected Layers Dialog - Steps through what to do about overlaps with other laye
 
 Step 1 lists the layers the overlaps touch and offers to add the missing ones to the map. Step 2
 asks what to do per layer: clip the edited area, clip the areas in that layer, or nothing. Step 3
-summarises and carries the choices out when the user clicks Perform. A step indicator at the top
-shows where the user is.
+summarises, offers to split an area that becomes several parts, and carries the choices out when
+the user clicks Perform. The edited layer is shown apart from the other layers in every step. A step
+indicator at the top shows where the user is.
 """
 
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from html import escape
 from typing import Callable, Dict, List, Optional
 
 from qgis.core import Qgis, QgsProject, QgsVectorLayer
-from qgis.PyQt.QtCore import QSize, Qt, pyqtSignal
+from qgis.PyQt.QtCore import QSize, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -25,8 +26,9 @@ from ...ui.utils import log
 from .icons import material_icon, material_pixmap
 from .layer_placement import add_below
 from .overlap_model import (
-    ACTION_CLIP_MINE, ACTION_CLIP_THEIRS, AffectedLayer, Overlap, action_description, affected_layers,
-    allowed_actions, object_count_text, sanitize_choices, save_notice,
+    ACTION_CLIP_MINE, ACTION_CLIP_THEIRS, AffectedLayer, Overlap, SplitItem, action_description,
+    action_explanation, affected_layers, allowed_actions, is_edited_layer, object_count_text, own_layer_count_text,
+    sanitize_choices, save_notice, split_note,
 )
 from .project_layers import project_wfs_layers
 
@@ -35,8 +37,8 @@ MARGIN = 12
 SPACING = 8
 ICON_SIZE = 18
 BADGE_SIZE = 24
-CHECK_SLOT_WIDTH = 22
-COMBO_MIN_WIDTH = 250
+STATE_SLOT_WIDTH = 120
+COMBO_MIN_WIDTH = 230
 ACTION_ICONS = {ACTION_CLIP_MINE: "content_cut", ACTION_CLIP_THEIRS: "vertical_split"}
 NO_ACTION_ICON = "block"
 
@@ -84,6 +86,7 @@ def _stylesheet(theme: _Theme) -> str:
     return f"""
 {d} QPushButton {{ background: transparent; border: 1px solid {theme.border}; border-radius: 8px;
     padding: 5px 14px; font-weight: 600; min-height: 20px; }}
+{d} QPushButton#small {{ padding: 2px 10px; min-height: 16px; font-weight: 500; }}
 {d} QPushButton:hover {{ background: {theme.hover}; }}
 {d} QPushButton:focus {{ border: 1px solid {ACCENT_HOVER}; }}
 {d} QPushButton:disabled {{ color: {theme.muted_css}; border-color: {theme.soft_border}; }}
@@ -160,18 +163,20 @@ def _muted_label(text: str, tip: str = "") -> QLabel:
     return label
 
 
-def _layer_name(layer: AffectedLayer, tr: Callable[[str], str]) -> QWidget:
-    """The name of a layer with the number of overlapped objects after it, in muted text."""
+def _layer_name(layer: AffectedLayer, tr: Callable[[str], str], own: bool = False, stacked: bool = False) -> QWidget:
+    """The name of a layer with the number of overlapped objects, in muted text, after it or below it."""
     widget = QWidget()
-    layout = QHBoxLayout(widget)
+    layout = QVBoxLayout(widget) if stacked else QHBoxLayout(widget)
     layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(SPACING)
+    layout.setSpacing(0 if stacked else SPACING)
     title = QLabel(layer.title)
     title.setTextFormat(Qt.TextFormat.PlainText)
     layout.addWidget(title)
-    layout.addWidget(_muted_label(object_count_text(layer.overlap_count, tr),
-                                  tr("Number of objects in the layer that your area overlaps")))
-    layout.addStretch(1)
+    count = own_layer_count_text(layer.overlap_count, tr) if own else object_count_text(layer.overlap_count, tr)
+    muted = _muted_label(count, tr("Number of objects in the layer that your area overlaps"))
+    layout.addWidget(muted)
+    if not stacked:
+        layout.addStretch(1)
     return widget
 
 
@@ -246,11 +251,12 @@ class AffectedLayersDialog(QDialog):
 
     The dialog does not take focus from the map, and is reused: set_overlaps replaces its content
     and goes back to step 1. execute_requested is emitted with the choice per layer (layer identity
-    to action) when the user clicks Perform; layers that are to be clipped and are not in the map
+    to action) and the split choices (scope to True if parts may become separate objects) when the
+    user clicks Perform; layers that are to be clipped and are not in the map
     have been added by then.
     """
 
-    execute_requested = pyqtSignal(dict)
+    execute_requested = pyqtSignal(dict, dict)
 
     def __init__(self, tr: Callable[[str], str], parent=None):
         """
@@ -264,8 +270,11 @@ class AffectedLayersDialog(QDialog):
         self._edited_layer_id = ""
         self._edited_type_name = ""
         self._layers: List[AffectedLayer] = []
-        self._checks: Dict[str, QCheckBox] = {}
         self._combos: Dict[str, QComboBox] = {}
+        self._explanations: Dict[str, QLabel] = {}
+        self._split_preview: Optional[Callable[[Dict[str, str]], List[SplitItem]]] = None
+        self._split_checks: Dict[str, QCheckBox] = {}
+        self._splits: Dict[str, bool] = {}
         self._choices: Dict[str, str] = {}
         self._busy = False
         self._final = False
@@ -274,7 +283,7 @@ class AffectedLayersDialog(QDialog):
         self.setModal(False)
         self.setWindowFlag(Qt.WindowType.Tool, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setMinimumWidth(580)
+        self.setMinimumWidth(640)
         self.setObjectName(DIALOG_NAME)
         self._theme = _theme()
         self.setStyleSheet(_stylesheet(self._theme))
@@ -351,6 +360,10 @@ class AffectedLayersDialog(QDialog):
         else:
             self._reset()
 
+    def set_split_preview(self, preview: Callable[[Dict[str, str]], List[SplitItem]]) -> None:
+        """Set the function that tells, from the choices, where an area would become several parts."""
+        self._split_preview = preview
+
     def _apply_theme(self) -> None:
         """Take the colours of the current palette, in case the theme changed since the dialog was made."""
         theme = _theme()
@@ -384,6 +397,7 @@ class AffectedLayersDialog(QDialog):
     def _reset(self) -> None:
         self._set_final(False)
         self._choices = {}
+        self._splits = {}
         self._combos.clear()
         self._go_to(0)
 
@@ -402,13 +416,13 @@ class AffectedLayersDialog(QDialog):
         self._list.setObjectName("layerList")
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self._list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._add_button = self._button(self._tr("Add to map"), "add")
-        self._add_button.clicked.connect(self._add_checked_layers)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._add_button = self._button(self._tr("Add all"), "add")
+        self._add_button.clicked.connect(self._add_all_layers)
         row = QHBoxLayout()
         row.addStretch(1)
         row.addWidget(self._add_button)
         layout.addWidget(intro)
-        layout.addWidget(_caption(self._tr("Layers")))
         layout.addWidget(self._list, 1)
         layout.addLayout(row)
         return page
@@ -446,63 +460,88 @@ class AffectedLayersDialog(QDialog):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(SPACING)
-        layout.addWidget(_caption(self._tr("Layers")))
         self._summary_layout = QVBoxLayout()
         self._summary_layout.setSpacing(SPACING)
         layout.addLayout(self._summary_layout)
         layout.addStretch(1)
         return page
 
+    def _sections(self) -> List[tuple]:
+        """The layers in two groups, the edited layer and the others; a group without layers is left out."""
+        own = [layer for layer in self._layers if is_edited_layer(layer, self._edited_type_name)]
+        others = [layer for layer in self._layers if layer not in own]
+        sections = [(self._tr("Your layer"), own), (self._tr("Other layers"), others)]
+        return [(title, layers) for title, layers in sections if layers]
+
+    def _own(self, layer: AffectedLayer) -> bool:
+        return is_edited_layer(layer, self._edited_type_name)
+
+    def _edited_title(self) -> str:
+        edited_layer = QgsProject.instance().mapLayer(self._edited_layer_id)
+        return edited_layer.name() if edited_layer else ""
+
     def _fill_layers(self) -> None:
         self._list.clear()
-        self._checks.clear()
-        for layer in self._layers:
-            row = self._layer_row(layer)
-            item = QListWidgetItem()
-            item.setSizeHint(row.sizeHint())
-            self._list.addItem(item)
-            self._list.setItemWidget(item, row)
+        for title, layers in self._sections():
+            heading = _caption(title)
+            heading.setContentsMargins(4, 6, 4, 0)
+            self._add_list_row(heading)
+            for layer in layers:
+                self._add_list_row(self._layer_row(layer))
         self._add_button.setEnabled(any(layer.addable for layer in self._layers))
 
+    def _add_list_row(self, widget: QWidget) -> None:
+        item = QListWidgetItem()
+        item.setSizeHint(widget.sizeHint())
+        self._list.addItem(item)
+        self._list.setItemWidget(item, widget)
+
     def _layer_row(self, layer: AffectedLayer) -> QWidget:
-        """A row: a slot for the checkbox, the layer icon, the name and a badge for its state."""
+        """A row: the layer icon, the name and, at the right, the state of the layer or a button to add it."""
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(SPACING)
-        # The slot has the same width in every row, so the rows line up whether or not there is a checkbox
+        layout.addWidget(_icon_label("layers"))
+        layout.addWidget(_layer_name(layer, self._tr, self._own(layer)), 1)
+        # The slot has the same width in every row, so the states line up
         slot = QWidget()
-        slot.setFixedWidth(CHECK_SLOT_WIDTH)
+        slot.setFixedWidth(STATE_SLOT_WIDTH)
         slot_layout = QHBoxLayout(slot)
         slot_layout.setContentsMargins(0, 0, 0, 0)
-        if layer.addable:
-            check = QCheckBox()
-            check.setChecked(True)
-            self._checks[layer.identity] = check
-            slot_layout.addWidget(check)
-        layout.addWidget(slot)
-        layout.addWidget(_icon_label("layers"))
-        layout.addWidget(_layer_name(layer, self._tr), 1)
+        slot_layout.setSpacing(SPACING)
+        slot_layout.addStretch(1)
         if layer.in_map:
             tip = self._tr("The layer is already in the map")
-            layout.addWidget(_muted_label(self._tr("In the map"), tip))
-            layout.addWidget(_icon_label("check", tip=tip, color=self._theme.accent_text))
+            slot_layout.addWidget(_muted_label(self._tr("In the map"), tip))
+            slot_layout.addWidget(_icon_label("check", tip=tip, color=self._theme.accent_text))
         elif not layer.addable:
             tip = self._tr("You do not have permission to read the layer, so it can not be added to the map.")
-            layout.addWidget(_muted_label(self._tr("No permission"), tip))
-            layout.addWidget(_icon_label("lock", tip=tip, color=self._theme.muted))
+            slot_layout.addWidget(_muted_label(self._tr("No permission"), tip))
+            slot_layout.addWidget(_icon_label("lock", tip=tip, color=self._theme.muted))
+        else:
+            button = self._button(self._tr("Add"), "add")
+            button.setObjectName("small")
+            button.setToolTip(self._tr("Add the layer to the map"))
+            button.clicked.connect(lambda _checked=False, identity=layer.identity: self._add_one_layer(identity))
+            slot_layout.addWidget(button)
+        layout.addWidget(slot)
         return row
 
-    def _add_checked_layers(self) -> None:
+    def _add_all_layers(self) -> None:
         offset = 0
         for layer in self._layers:
-            check = self._checks.get(layer.identity)
-            if not layer.addable or check is None or not check.isChecked():
-                continue
-            if self._add_layer(layer, offset):
+            if layer.addable and self._add_layer(layer, offset):
                 layer.in_map = True
                 offset += 1
         self._fill_layers()
+
+    def _add_one_layer(self, identity: str) -> None:
+        for layer in self._layers:
+            if layer.identity == identity and layer.addable and self._add_layer(layer, 0):
+                layer.in_map = True
+        # The button that was clicked is part of the list, so the list is rebuilt after the click is handled
+        QTimer.singleShot(0, self._fill_layers)
 
     def _add_layer(self, layer: AffectedLayer, offset: int) -> bool:
         uri = build_wfs_layer_uri(self._wfs_url, layer.type_name, authcfg=self._authcfg or None)
@@ -522,34 +561,58 @@ class AffectedLayersDialog(QDialog):
         return self._tr("Do nothing")
 
     def _fill_choices(self) -> None:
-        """Build one row per layer; earlier selections are kept."""
+        """Build one row per layer, with what the choice means below it; earlier selections are kept."""
         chosen = sanitize_choices(self._layers, self._current_choices(), self._edited_type_name)
         _clear(self._choices_grid)
         self._combos.clear()
+        self._explanations.clear()
 
-        self._choices_grid.addWidget(_caption(self._tr("Layer")), 0, 1)
-        self._choices_grid.addWidget(_caption(self._tr("Action")), 0, 2)
-        for row, layer in enumerate(self._layers, start=1):
-            combo = QComboBox()
-            combo.setMinimumWidth(COMBO_MIN_WIDTH)
-            # A plain list view with the styled delegate, so the style sheet paints the rows on every platform
-            view = QListView()
-            view.setItemDelegate(QStyledItemDelegate(view))
-            combo.setView(view)
-            for action in allowed_actions(layer, self._edited_type_name):
-                icon = material_icon(_action_icon_name(action), selected_color=QColor("#ffffff"))
-                combo.addItem(icon, self._action_text(action, layer), action)
-            combo.setCurrentIndex(max(0, combo.findData(chosen[layer.identity])))
-            self._combos[layer.identity] = combo
-            self._choices_grid.addWidget(_icon_label("layers"), row, 0)
-            self._choices_grid.addWidget(_layer_name(layer, self._tr), row, 1)
-            self._choices_grid.addWidget(combo, row, 2)
-            if not layer.writable:
-                lock = _icon_label("lock", color=self._theme.muted, tip=self._tr(
-                    "You do not have permission to change {0}, so its areas can not be clipped.").format(layer.title))
-                self._choices_grid.addWidget(lock, row, 3)
+        row = 0
+        for title, layers in self._sections():
+            self._choices_grid.addWidget(_caption(title), row, 0, 1, 4)
+            row += 1
+            for layer in layers:
+                self._add_choice_row(layer, chosen[layer.identity], row)
+                row += 2
         self._choices_grid.setColumnStretch(1, 1)
         self._lock_note.setVisible(any(not layer.writable for layer in self._layers))
+
+    def _add_choice_row(self, layer: AffectedLayer, chosen: str, row: int) -> None:
+        """A row with the layer and a choice, and a muted line below it that explains the choice."""
+        combo = QComboBox()
+        combo.setMinimumWidth(COMBO_MIN_WIDTH)
+        # A plain list view with the styled delegate, so the style sheet paints the rows on every platform
+        view = QListView()
+        view.setItemDelegate(QStyledItemDelegate(view))
+        combo.setView(view)
+        for action in allowed_actions(layer, self._edited_type_name):
+            icon = material_icon(_action_icon_name(action), selected_color=QColor("#ffffff"))
+            combo.addItem(icon, self._action_text(action, layer), action)
+        combo.setCurrentIndex(max(0, combo.findData(chosen)))
+        self._combos[layer.identity] = combo
+        explanation = _wrapped_label("", "muted")
+        self._explanations[layer.identity] = explanation
+        combo.currentIndexChanged.connect(lambda _index, item=layer: self._explain(item))
+        self._explain(layer)
+
+        self._choices_grid.addWidget(_icon_label("layers"), row, 0)
+        self._choices_grid.addWidget(_layer_name(layer, self._tr, self._own(layer), stacked=True), row, 1)
+        self._choices_grid.addWidget(combo, row, 2)
+        self._choices_grid.addWidget(explanation, row + 1, 1, 1, 2)
+        if not layer.writable:
+            lock = _icon_label("lock", color=self._theme.muted, tip=self._tr(
+                "You do not have permission to change {0}, so its areas can not be clipped.").format(layer.title))
+            self._choices_grid.addWidget(lock, row, 3)
+
+    def _explain(self, layer: AffectedLayer) -> None:
+        """Show what the current choice of a layer means, and make room for it."""
+        combo = self._combos.get(layer.identity)
+        label = self._explanations.get(layer.identity)
+        if combo is None or label is None:
+            return
+        label.setText(action_explanation(layer, combo.currentData(), self._tr, self._edited_title(),
+                                         self._edited_type_name))
+        self._grow_to_fit()
 
     def _current_choices(self) -> Dict[str, str]:
         if self._combos:
@@ -625,17 +688,45 @@ class AffectedLayersDialog(QDialog):
         self._go_to(self._pages.currentIndex() + step)
 
     def _fill_summary(self) -> None:
-        """One card per layer, then the note about saving in an info box."""
+        """One card per layer in two groups, the notes about parts that can be split, then the note about saving."""
         _clear(self._summary_layout)
         choices = sanitize_choices(self._layers, self._choices, self._edited_type_name)
-        for layer in self._layers:
-            self._summary_layout.addWidget(self._summary_card(layer, choices[layer.identity]))
+        for title, layers in self._sections():
+            self._summary_layout.addWidget(_caption(title))
+            for layer in layers:
+                self._summary_layout.addWidget(self._summary_card(layer, choices[layer.identity]))
 
-        edited_layer = QgsProject.instance().mapLayer(self._edited_layer_id)
-        notice = save_notice(self._layers, choices, self._tr, edited_layer.name() if edited_layer else "",
+        self._split_checks.clear()
+        items = self._split_preview(choices) if self._split_preview is not None else []
+        for item in items:
+            self._summary_layout.addWidget(self._split_card(item))
+
+        notice = save_notice(self._layers, choices, self._tr, self._edited_title(),
                              self._edited_type_name, emphasis=lambda name: f"<b>{escape(name)}</b>")
         if notice:
             self._summary_layout.addWidget(self._info_box(notice))
+
+    def _split_card(self, item: SplitItem) -> QFrame:
+        """A warning card that says an area becomes several parts, with a checkbox to make them separate objects."""
+        note, check_text = split_note(item, self._tr)
+        card = QFrame()
+        card.setObjectName("warning")
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(MARGIN, 10, MARGIN, 10)
+        layout.setSpacing(MARGIN)
+        layout.addWidget(_icon_label("warning", color=QColor(WARNING)), 0, Qt.AlignmentFlag.AlignTop)
+        text = QVBoxLayout()
+        text.setSpacing(SPACING)
+        label = _wrapped_label(note)
+        label.setStyleSheet("background: transparent; border: 0;")
+        text.addWidget(label)
+        check = QCheckBox(check_text)
+        check.setChecked(self._splits.get(item.scope, True))
+        check.toggled.connect(lambda checked, scope=item.scope: self._splits.__setitem__(scope, checked))
+        self._split_checks[item.scope] = check
+        text.addWidget(check)
+        layout.addLayout(text, 1)
+        return card
 
     def _go_to(self, index: int) -> None:
         index = max(0, min(index, STEP_COUNT - 1))
@@ -671,4 +762,4 @@ class AffectedLayersDialog(QDialog):
                 if self._add_layer(layer, offset):
                     layer.in_map = True
                     offset += 1
-        self.execute_requested.emit(choices)
+        self.execute_requested.emit(choices, {scope: check.isChecked() for scope, check in self._split_checks.items()})

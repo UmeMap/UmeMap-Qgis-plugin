@@ -427,6 +427,83 @@ class WritableLayerTests(unittest.TestCase):
         self.assertFalse(layers[0].writable)
 
 
+class SplitTests(unittest.TestCase):
+    def test_several_parts_become_objects_when_allowed(self):
+        self.assertEqual(model.decide_trim(3, False, allow_split=True), model.TRIM_SPLIT_INTO)
+
+    def test_allow_split_changes_nothing_else(self):
+        self.assertEqual(model.decide_trim(0, False, allow_split=True), model.TRIM_EMPTY)
+        self.assertEqual(model.decide_trim(1, False, allow_split=True), model.TRIM_OK)
+        self.assertEqual(model.decide_trim(2, True, allow_split=True), model.TRIM_OK)
+
+    def test_copy_leaves_out_the_primary_key_in_any_case(self):
+        names = ["OrgDataObjectGuid", "gml_id", "Namn", "WKTID", "Kommentar"]
+        self.assertEqual(model.fields_to_copy(names), ["Namn", "Kommentar"])
+
+    def test_copy_leaves_out_fields_the_source_fills_in(self):
+        names = ["OrgDataObjectGuid", "Namn", "Skapad", "Area"]
+        self.assertEqual(model.fields_to_copy(names, ["skapad", "AREA"]), ["Namn"])
+
+    def test_copy_keeps_the_order_and_all_other_fields(self):
+        self.assertEqual(model.fields_to_copy(["b", "a", "c"]), ["b", "a", "c"])
+
+    def test_own_note_names_the_number_of_parts(self):
+        item = model.SplitItem(scope=model.SPLIT_OWN, title="Bostadsområden", objects=1, parts=3)
+        note, check = model.split_note(item, lambda text: text)
+        self.assertEqual(note, "Your area becomes 3 parts. The layer allows only one area per object.")
+        self.assertEqual(check, "Split into 3 objects with the same data")
+
+    def test_own_note_for_several_objects(self):
+        item = model.SplitItem(scope=model.SPLIT_OWN, title="L", objects=2, parts=5)
+        note, check = model.split_note(item, lambda text: text)
+        self.assertIn("2 of your areas become several parts", note)
+        self.assertEqual(check, "Split into several objects with the same data")
+
+    def test_neighbour_note_names_the_layer(self):
+        item = model.SplitItem(scope="umemap:fast", title="Fastigheter", objects=1, parts=2)
+        note, _ = model.split_note(item, lambda text: text)
+        self.assertEqual(note, "Fastigheter: 1 object becomes several parts. The layer allows only one area per "
+                               "object.")
+
+
+class ExplanationTests(unittest.TestCase):
+    EDITED = "UmeMap:Bostad"
+
+    def _text(self, layer, action):
+        return model.action_explanation(layer, action, lambda text: text, "Bostad", self.EDITED)
+
+    def test_clip_mine_in_another_layer(self):
+        layer = _layer("Fastigheter", "UmeMap:Fast")
+        self.assertEqual(self._text(layer, model.ACTION_CLIP_MINE),
+                         "Your area is reduced so that it ends at the border to Fastigheter. Fastigheter is not "
+                         "changed.")
+
+    def test_clip_mine_in_the_edited_layer(self):
+        layer = _layer("Bostad", self.EDITED)
+        self.assertEqual(self._text(layer, model.ACTION_CLIP_MINE),
+                         "Your area is reduced so that it ends at the other areas in Bostad.")
+
+    def test_clip_theirs_names_both_layers(self):
+        layer = _layer("Fastigheter", "UmeMap:Fast")
+        self.assertEqual(self._text(layer, model.ACTION_CLIP_THEIRS),
+                         "Your area is kept whole. The areas in Fastigheter are reduced and must be saved before "
+                         "Bostad.")
+
+    def test_nothing_says_the_server_refuses(self):
+        layer = _layer("Fastigheter", "UmeMap:Fast")
+        self.assertEqual(self._text(layer, model.ACTION_NOTHING),
+                         "The overlap remains, and the server refuses to save.")
+
+    def test_edited_layer_is_found_by_normalised_type_name(self):
+        self.assertTrue(model.is_edited_layer(_layer("Bostad", "umemap:bostad"), self.EDITED))
+        self.assertFalse(model.is_edited_layer(_layer("Fast", "UmeMap:Fast"), self.EDITED))
+        self.assertFalse(model.is_edited_layer(_layer("Fast", ""), ""))
+
+    def test_own_layer_count_text(self):
+        self.assertEqual(model.own_layer_count_text(1, lambda text: text), "1 other object in the same layer")
+        self.assertEqual(model.own_layer_count_text(2, lambda text: text), "2 other objects in the same layer")
+
+
 class ObjectCountTextTests(unittest.TestCase):
     def test_one_object_and_several(self):
         tr = lambda text: text

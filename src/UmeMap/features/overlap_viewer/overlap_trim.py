@@ -4,17 +4,20 @@ Overlap Trim - Cuts the overlap areas off the areas the user has drawn or change
 
 The new geometry of an object is its current geometry in the edit buffer minus the union of its
 overlap areas from the server. All objects are changed in one edit command, so one undo reverts
-the whole trim. Objects in other layers are never changed.
+the whole trim. Objects in other layers are never changed. If the layer holds single parts and the
+result has several, the user may choose to make each extra part a new object with copied attributes.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
-from qgis.core import Qgis, QgsDistanceArea, QgsGeometry, QgsProject, QgsVectorLayer, QgsWkbTypes
+from qgis.core import (
+    NULL, Qgis, QgsDistanceArea, QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer, QgsWkbTypes,
+)
 
 from .overlap_model import (
-    MIN_SLIVER_AREA, TRIM_EMPTY, TRIM_FAILED, TRIM_OK, TRIM_SPLIT, Overlap, TrimTarget, decide_trim, geojson_to_wkt,
-    polygonal_geometry,
+    MIN_SLIVER_AREA, TRIM_EMPTY, TRIM_FAILED, TRIM_OK, TRIM_SPLIT, TRIM_SPLIT_INTO, Overlap, TrimTarget, decide_trim,
+    fields_to_copy, geojson_to_wkt, polygonal_geometry,
 )
 
 
@@ -25,6 +28,7 @@ class TrimReport:
     empty: List[str] = field(default_factory=list)
     split: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)
+    divided: Dict[str, int] = field(default_factory=dict)  # key to the number of objects its parts became
 
     @property
     def all_trimmed(self) -> bool:
@@ -33,17 +37,18 @@ class TrimReport:
 
 
 def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text: str,
-                  skipped: Optional[List[str]] = None) -> TrimReport:
+                  skipped: Optional[List[str]] = None, allow_split: bool = False) -> TrimReport:
     """
     Cut the overlaps off the objects, in one edit command.
 
     An object is left as it is if nothing would be left of it, or if it would be split into
-    several parts in a single-part layer.
+    several parts in a single-part layer and allow_split is false.
 
     :param layer: The edited layer
     :param targets: Objects with their overlaps
     :param command_text: Name of the edit command, shown in the undo list
     :param skipped: Keys of objects that could not be looked up, reported as failed
+    :param allow_split: True to make the extra parts new objects in a single-part layer
     :return: What happened to each object
     """
     report = TrimReport(failed=list(skipped or []))
@@ -52,9 +57,9 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
     changes = []
 
     for target in targets:
-        geometry = _trimmed_geometry(layer, target, area_meter, multipart, report)
-        if geometry is not None:
-            changes.append((target, geometry))
+        result = _trimmed_geometry(layer, target, area_meter, multipart, report, allow_split)
+        if result is not None:
+            changes.append((target,) + result)
 
     if not changes:
         return report
@@ -62,9 +67,11 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
     layer.beginEditCommand(command_text)
     completed = False
     try:
-        for target, geometry in changes:
+        for target, geometry, extra_parts in changes:
             if layer.changeGeometry(target.fid, geometry):
                 report.trimmed.append(target.key)
+                if extra_parts:
+                    report.divided[target.key] = 1 + add_part_features(layer, layer.getFeature(target.fid), extra_parts)
             else:
                 report.failed.append(target.key)
         completed = True
@@ -78,21 +85,24 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
 
 
 def _trimmed_geometry(layer: QgsVectorLayer, target: TrimTarget, area_meter: QgsDistanceArea, multipart: bool,
-                      report: TrimReport) -> Optional[QgsGeometry]:
+                      report: TrimReport, allow_split: bool) -> Optional[Tuple[QgsGeometry, List[QgsGeometry]]]:
+    """The new geometry of an object and the extra parts that become new objects; None if it is left as it is."""
     feature = layer.getFeature(target.fid)
     geometry = feature.geometry() if feature.isValid() else None
-    outcome, result = cut_geometry(geometry, overlap_union(target.overlaps), area_meter, multipart)
+    outcome, result = cut_geometry(geometry, overlap_union(target.overlaps), area_meter, multipart, allow_split)
     if outcome == TRIM_EMPTY:
         report.empty.append(target.key)
     elif outcome == TRIM_SPLIT:
         report.split.append(target.key)
+    elif outcome == TRIM_SPLIT_INTO:
+        return result[0], result[1:]
     elif outcome != TRIM_OK:
         report.failed.append(target.key)
-    return result if outcome == TRIM_OK else None
+    return (result, []) if outcome == TRIM_OK else None
 
 
 def cut_geometry(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry], area_meter: QgsDistanceArea,
-                 multipart: bool) -> Tuple[str, Optional[QgsGeometry]]:
+                 multipart: bool, allow_split: bool = False):
     """
     Take one geometry off another, throw away tiny slivers and decide if the result may be saved.
 
@@ -102,21 +112,69 @@ def cut_geometry(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry], ar
     :param cut: The geometry to take off
     :param area_meter: Measures the areas of the parts
     :param multipart: True if the layer holds multipart geometries
-    :return: (TRIM_OK, new geometry), or (TRIM_EMPTY / TRIM_SPLIT / TRIM_FAILED, None)
+    :param allow_split: True if several parts in a single-part layer may become separate objects
+    :return: (TRIM_OK, new geometry), (TRIM_SPLIT_INTO, list of the parts), or
+        (TRIM_EMPTY / TRIM_SPLIT / TRIM_FAILED, None)
     """
-    geometry = valid_geometry(geometry)
-    if geometry is None or cut is None or cut.isNull():
-        return TRIM_FAILED, None
-
-    result = geometry.difference(cut)
-    parts = polygon_parts(result, area_meter) if not result.isNull() else None
+    parts = cut_parts(geometry, cut, area_meter)
     if parts is None:
         return TRIM_FAILED, None
 
-    outcome = decide_trim(len(parts), multipart)
+    outcome = decide_trim(len(parts), multipart, allow_split)
+    if outcome == TRIM_SPLIT_INTO:
+        return outcome, parts
     if outcome != TRIM_OK:
         return outcome, None
     return TRIM_OK, QgsGeometry.collectGeometry(parts) if multipart else parts[0]
+
+
+def cut_parts(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry],
+              area_meter: QgsDistanceArea) -> Optional[List[QgsGeometry]]:
+    """The polygon parts left of a geometry when another is taken off it, without slivers; None if it failed."""
+    geometry = valid_geometry(geometry)
+    if geometry is None or cut is None or cut.isNull():
+        return None
+    result = geometry.difference(cut)
+    return polygon_parts(result, area_meter) if not result.isNull() else None
+
+
+def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[QgsGeometry]) -> int:
+    """
+    Add one new object per part, with the attributes of the source object; returns how many were added.
+
+    The primary key and the attributes the data source fills in itself are left empty, so the server gives them
+    new values.
+    """
+    fields = layer.fields()
+    provider = layer.dataProvider()
+    generated = [fields.at(index).name() for index in range(fields.count()) if provider.defaultValueClause(index)]
+    copied = set(fields_to_copy(fields.names(), generated))
+    added = 0
+    for part in parts:
+        feature = QgsFeature(fields)
+        for index in range(fields.count()):
+            name = fields.at(index).name()
+            feature.setAttribute(index, source[name] if name in copied else NULL)
+        feature.setGeometry(part)
+        if layer.addFeature(feature):
+            added += 1
+    return added
+
+
+def preview_parts(layer: QgsVectorLayer, targets: List[TrimTarget]) -> Tuple[int, int]:
+    """For a single-part layer: how many of the objects become several parts when trimmed, and how many parts."""
+    if QgsWkbTypes.isMultiType(layer.wkbType()):
+        return 0, 0
+    area_meter = area_meter_for(layer)
+    objects = parts_in_all = 0
+    for target in targets:
+        feature = layer.getFeature(target.fid)
+        parts = cut_parts(feature.geometry() if feature.isValid() else None, overlap_union(target.overlaps),
+                          area_meter)
+        if parts is not None and len(parts) > 1:
+            objects += 1
+            parts_in_all += len(parts)
+    return objects, parts_in_all
 
 
 def overlap_union(overlaps: List[Overlap]) -> Optional[QgsGeometry]:

@@ -89,22 +89,48 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "Ytorna i lagret klipps där de överlappar din yta.",
         "The layer is added to the map.": "Lagret läggs till i kartan.",
         "Nothing is done.": "Inget görs.",
-        "Layers": "Lager",
-        "Layer": "Lager",
-        "Action": "Åtgärd",
+        "Your layer": "Ditt lager",
+        "Other layers": "Andra lager",
+        "Add": "Lägg till",
+        "Add all": "Lägg till alla",
+        "Add the layer to the map": "Lägg till lagret i kartan",
+        "1 other object in the same layer": "1 annat objekt i samma lager",
+        "{0} other objects in the same layer": "{0} andra objekt i samma lager",
+        "Your area is reduced so that it ends at the border to {0}. {0} is not changed.":
+            "Din yta minskas så att den slutar vid gränsen mot {0}. {0} ändras inte.",
+        "Your area is reduced so that it ends at the other areas in {0}.":
+            "Din yta minskas så att den slutar vid de andra ytorna i {0}.",
+        "Your area is kept whole. The areas in {0} are reduced and must be saved before {1}.":
+            "Din yta behålls hel. Ytorna i {0} minskas och ska sparas före {1}.",
+        "The overlap remains, and the server refuses to save.":
+            "Överlappet blir kvar, och servern nekar sparningen.",
+        "Your area becomes {0} parts. The layer allows only one area per object.":
+            "Din yta blir {0} delar. Lagret tillåter bara en yta per objekt.",
+        "{0} of your areas become several parts. The layer allows only one area per object.":
+            "{0} av dina ytor blir flera delar. Lagret tillåter bara en yta per objekt.",
+        "{0}: {1} becomes several parts. The layer allows only one area per object.":
+            "{0}: {1} blir flera delar. Lagret tillåter bara en yta per objekt.",
+        "Split into {0} objects with the same data": "Dela upp i {0} objekt med samma uppgifter",
+        "Split into several objects with the same data": "Dela upp i flera objekt med samma uppgifter",
         "The areas in {0} are clipped but not saved. Save {0} before you save {1}.":
             "Ytorna i {0} är klippta men inte sparade. Spara {0} före {1}.",
 
         # Overlap results
         "Your area: entirely within the overlap, not changed: {0}":
             "Din yta: ligger helt inom överlappet, ändrades inte: {0}",
-        "Your area: would be split into several parts, which this layer does not allow, not changed: {0}":
-            "Din yta: skulle delas i flera delar, vilket lagret inte tillåter, ändrades inte: {0}",
+        "Your area would become several parts, and the layer allows only one area per object, so it was not changed.":
+            "Din yta skulle bli flera delar, och lagret tillåter bara en yta per objekt, så den ändrades inte.",
+        "Some of your areas would become several parts, and the layer allows only one area per object, so they were "
+        "not changed.":
+            "Några av dina ytor skulle bli flera delar, och lagret tillåter bara en yta per objekt, så de ändrades "
+            "inte.",
         "Your area: could not be changed: {0}": "Din yta: kunde inte ändras: {0}",
         "{0}: entirely within your area, not changed: {1}":
             "{0}: ligger helt inom din yta, ändrades inte: {1}",
-        "{0}: would be split into several parts, which the layer does not allow, not changed: {1}":
-            "{0}: skulle delas i flera delar, vilket lagret inte tillåter, ändrades inte: {1}",
+        "{0}: some objects would become several parts, and the layer allows only one area per object, so they were "
+        "not changed.":
+            "{0}: några objekt skulle bli flera delar, och lagret tillåter bara en yta per objekt, så de ändrades "
+            "inte.",
         "{0}: could not be changed: {1}": "{0}: kunde inte ändras: {1}",
         "{0}: objects not found: {1}": "{0}: objekt hittades inte: {1}",
         "{0}: objects that no longer overlap your area, not changed: {1}":

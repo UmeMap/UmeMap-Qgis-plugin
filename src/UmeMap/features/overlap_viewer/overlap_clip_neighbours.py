@@ -11,7 +11,7 @@ answer (see drop_clipped_overlaps).
 """
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Mapping, Optional
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from qgis.core import (
     Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeatureRequest, QgsGeometry, QgsProject,
@@ -20,11 +20,11 @@ from qgis.core import (
 
 from ...core.wfs_utils import parse_wfs_data_source
 from .overlap_model import (
-    MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT, Overlap, drop_resolved_overlaps,
-    geojson_to_wkt, neighbour_ids, overlap_identity, padded_extent, pick_pk_field, polygonal_geometry,
-    read_feature_id, shrink_distance, still_overlaps,
+    MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT, TRIM_SPLIT_INTO, Overlap,
+    drop_resolved_overlaps, geojson_to_wkt, neighbour_ids, overlap_identity, padded_extent, pick_pk_field,
+    polygonal_geometry, read_feature_id, shrink_distance, still_overlaps,
 )
-from .overlap_trim import area_meter_for, cut_geometry, valid_geometry
+from .overlap_trim import add_part_features, area_meter_for, cut_geometry, valid_geometry
 from .project_layers import find_wfs_layer
 
 MAX_ERROR_LENGTH = 300
@@ -37,6 +37,7 @@ class NeighbourReport:
     clipped: int = 0
     empty: int = 0
     split: int = 0
+    divided: int = 0  # objects whose parts became separate objects
     failed: int = 0
     not_found: int = 0
     no_overlap: int = 0
@@ -47,7 +48,8 @@ class NeighbourReport:
 
 def clip_neighbours(layer: Optional[QgsVectorLayer], title: str, overlaps: List[Overlap],
                     edited_geometry: Callable[[str], Optional[QgsGeometry]],
-                    edited_crs: QgsCoordinateReferenceSystem, command_text: str) -> NeighbourReport:
+                    edited_crs: QgsCoordinateReferenceSystem, command_text: str,
+                    allow_split: bool = False) -> NeighbourReport:
     """
     Cut the edited areas off the overlapped objects of a neighbour layer, without saving the layer.
 
@@ -57,6 +59,7 @@ def clip_neighbours(layer: Optional[QgsVectorLayer], title: str, overlaps: List[
     :param edited_geometry: Gives the current geometry of an edited object from its key
     :param edited_crs: CRS of the edited layer, which the overlap and edited geometries are in
     :param command_text: Name of the edit command, shown in the undo list
+    :param allow_split: True to make the extra parts of an object new objects in a single-part layer
     :return: What happened
     """
     report = NeighbourReport(title=title)
@@ -78,7 +81,7 @@ def clip_neighbours(layer: Optional[QgsVectorLayer], title: str, overlaps: List[
         return report
 
     try:
-        changes = _changes(layer, pk_field, by_id, overlaps, edited_geometry, edited_crs, report)
+        changes = _changes(layer, pk_field, by_id, overlaps, edited_geometry, edited_crs, report, allow_split)
         if changes:
             _apply(layer, changes, was_editable, command_text, report)
         elif not was_editable:
@@ -92,7 +95,7 @@ def clip_neighbours(layer: Optional[QgsVectorLayer], title: str, overlaps: List[
 
 def _changes(layer: QgsVectorLayer, pk_field: str, by_id: Dict[str, List[str]], overlaps: List[Overlap],
              edited_geometry: Callable[[str], Optional[QgsGeometry]], edited_crs: QgsCoordinateReferenceSystem,
-             report: NeighbourReport) -> list:
+             report: NeighbourReport, allow_split: bool = False) -> list:
     transform = _transform(edited_crs, layer.crs())
     found = _find_neighbours(layer, pk_field, set(by_id), overlaps, transform)
 
@@ -110,9 +113,12 @@ def _changes(layer: QgsVectorLayer, pk_field: str, by_id: Dict[str, List[str]], 
             report.no_overlap += 1
             continue
 
-        outcome, new_geometry = cut_geometry(geometry, cut, meter, multipart)
+        outcome, new_geometry = cut_geometry(geometry, cut, meter, multipart, allow_split)
         if outcome == TRIM_OK:
-            changes.append((feature.id(), new_geometry))
+            changes.append((feature, new_geometry, []))
+            report.fids[pk] = feature.id()
+        elif outcome == TRIM_SPLIT_INTO:
+            changes.append((feature, new_geometry[0], new_geometry[1:]))
             report.fids[pk] = feature.id()
         elif outcome == TRIM_EMPTY:
             report.empty += 1
@@ -192,9 +198,12 @@ def _apply(layer: QgsVectorLayer, changes: list, was_editable: bool, command_tex
     layer.beginEditCommand(command_text)
     changed = 0
     try:
-        for fid, geometry in changes:
-            if layer.changeGeometry(fid, geometry):
+        for feature, geometry, extra_parts in changes:
+            if layer.changeGeometry(feature.id(), geometry):
                 changed += 1
+                if extra_parts:
+                    add_part_features(layer, feature, extra_parts)
+                    report.divided += 1
             else:
                 report.failed += 1
     except Exception:
@@ -207,6 +216,25 @@ def _apply(layer: QgsVectorLayer, changes: list, was_editable: bool, command_tex
         return
     layer.endEditCommand()
     report.clipped = changed
+
+
+def preview_split(layer: Optional[QgsVectorLayer], overlaps: List[Overlap],
+                  edited_geometry: Callable[[str], Optional[QgsGeometry]],
+                  edited_crs: QgsCoordinateReferenceSystem) -> Tuple[int, int]:
+    """
+    Without changing anything: how many objects of a single-part neighbour layer would become several parts
+    when the edited areas are cut off, and how many parts that is in all.
+    """
+    if layer is None or QgsWkbTypes.isMultiType(layer.wkbType()):
+        return 0, 0
+    by_id, _ = neighbour_ids(overlaps)
+    pk_field = pick_pk_field(layer.fields().names())
+    if pk_field is None or not by_id:
+        return 0, 0
+    changes = _changes(layer, pk_field, by_id, overlaps, edited_geometry, edited_crs, NeighbourReport(title=""),
+                       allow_split=True)
+    divided = [extra for _, _, extra in changes if extra]
+    return len(divided), sum(1 + len(extra) for extra in divided)
 
 
 def drop_clipped_overlaps(overlaps: List[Overlap], edited_layer: QgsVectorLayer,

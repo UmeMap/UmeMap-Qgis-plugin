@@ -23,6 +23,9 @@ MIN_EXTENT_SIZE_DEGREES = 0.00005
 # Polygon parts smaller than this (m2) are thrown away after the overlap has been trimmed off
 MIN_SLIVER_AREA = 0.01
 
+# Scope of the split choice that belongs to the edited area; a neighbour layer's scope is its identity
+SPLIT_OWN = "own"
+
 # Two areas overlap only if they share more than this (m2) and still do after both are shrunk by the distance (m),
 # like the server decides. A degree is about 111 km at the equator; used when the CRS is geographic.
 OVERLAP_MIN_AREA = 0.0001
@@ -33,6 +36,7 @@ METERS_PER_DEGREE = 111320.0
 TRIM_OK = "ok"
 TRIM_EMPTY = "empty"
 TRIM_SPLIT = "split"
+TRIM_SPLIT_INTO = "split_into"
 TRIM_FAILED = "failed"
 
 # What the user can choose to do about the overlap with a layer
@@ -101,20 +105,62 @@ class TrimTarget:
     overlaps: List[Overlap]
 
 
-def decide_trim(part_count: int, layer_is_multipart: bool) -> str:
+def decide_trim(part_count: int, layer_is_multipart: bool, allow_split: bool = False) -> str:
     """
     Decide what to do with the polygon parts left when the overlap has been taken off an area.
 
     :param part_count: Number of polygon parts left, after tiny slivers were thrown away
     :param layer_is_multipart: True if the layer holds multipart geometries
+    :param allow_split: True if the user wants the parts of a single-part layer as separate objects
     :return: TRIM_EMPTY (nothing left, leave the object as it is), TRIM_SPLIT (several parts in a
-        single-part layer, leave the object as it is) or TRIM_OK
+        single-part layer, leave the object as it is), TRIM_SPLIT_INTO (several parts that become
+        one object each) or TRIM_OK
     """
     if part_count <= 0:
         return TRIM_EMPTY
     if part_count > 1 and not layer_is_multipart:
-        return TRIM_SPLIT
+        return TRIM_SPLIT_INTO if allow_split else TRIM_SPLIT
     return TRIM_OK
+
+
+def fields_to_copy(field_names: Iterable[str], generated: Iterable[str] = ()) -> List[str]:
+    """
+    The attributes a new object made from a part of another object gets a copy of.
+
+    The primary key and the attributes the data source fills in itself are left out, so they get new values.
+
+    :param field_names: Attribute names of the layer
+    :param generated: Names of the attributes that have a default value clause in the data source
+    """
+    skipped = {name.lower() for name in FEATURE_ID_FIELDS} | {name.lower() for name in generated}
+    return [name for name in field_names if name.lower() not in skipped]
+
+
+def is_edited_layer(layer: "AffectedLayer", edited_type_name: str) -> bool:
+    """True if an affected layer is the edited layer itself, i.e. the area overlaps other objects of its own layer."""
+    edited = normalize_type_name(edited_type_name)
+    return bool(edited) and normalize_type_name(layer.type_name) == edited
+
+
+@dataclass
+class SplitItem:
+    """An edited area or a neighbour layer where clipping leaves several parts in a layer for single parts."""
+    scope: str  # SPLIT_OWN for the edited area, otherwise the identity of the neighbour layer
+    title: str  # name of the layer
+    objects: int  # how many objects become several parts
+    parts: int  # how many parts they become in all
+
+
+def split_note(item: SplitItem, tr: Callable[[str], str]) -> Tuple[str, str]:
+    """The note and the text of the checkbox that offer to make the parts separate objects."""
+    if item.scope == SPLIT_OWN:
+        if item.objects == 1:
+            return (tr("Your area becomes {0} parts. The layer allows only one area per object.").format(item.parts),
+                    tr("Split into {0} objects with the same data").format(item.parts))
+        return (tr("{0} of your areas become several parts. The layer allows only one area per object.").format(
+            item.objects), tr("Split into several objects with the same data"))
+    return (tr("{0}: {1} becomes several parts. The layer allows only one area per object.").format(
+        item.title, object_count_text(item.objects, tr)), tr("Split into several objects with the same data"))
 
 
 def plan_trim(objects: Iterable[Tuple[str, Optional[int], List[Overlap]]],
@@ -626,6 +672,26 @@ def pick_pk_field(field_names: Iterable[str]) -> Optional[str]:
 def object_count_text(count: int, tr: Callable[[str], str]) -> str:
     """The number of overlapped objects in a layer as text, e.g. "2 objects"."""
     return tr("1 object") if count == 1 else tr("{0} objects").format(count)
+
+
+def own_layer_count_text(count: int, tr: Callable[[str], str]) -> str:
+    """The number of other objects in the edited layer that the area overlaps, e.g. "2 other objects in the layer"."""
+    if count == 1:
+        return tr("1 other object in the same layer")
+    return tr("{0} other objects in the same layer").format(count)
+
+
+def action_explanation(layer: AffectedLayer, action: str, tr: Callable[[str], str], edited_title: str,
+                       edited_type_name: str = "") -> str:
+    """What a choice means, in one sentence, shown under the choice in step 2."""
+    if action == ACTION_CLIP_MINE:
+        if is_edited_layer(layer, edited_type_name):
+            return tr("Your area is reduced so that it ends at the other areas in {0}.").format(layer.title)
+        return tr("Your area is reduced so that it ends at the border to {0}. {0} is not changed.").format(layer.title)
+    if action == ACTION_CLIP_THEIRS:
+        return tr("Your area is kept whole. The areas in {0} are reduced and must be saved before {1}.").format(
+            layer.title, edited_title)
+    return tr("The overlap remains, and the server refuses to save.")
 
 
 def action_description(layer: AffectedLayer, action: str, tr: Callable[[str], str]) -> str:
