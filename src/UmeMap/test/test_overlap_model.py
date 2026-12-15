@@ -440,24 +440,12 @@ class SplitTests(unittest.TestCase):
         names = ["OrgDataObjectGuid", "gml_id", "Namn", "WKTID", "Kommentar"]
         self.assertEqual(model.fields_to_copy(names), ["Namn", "Kommentar"])
 
-    def test_copy_leaves_out_fields_the_source_fills_in(self):
-        names = ["OrgDataObjectGuid", "Namn", "Skapad", "Area"]
-        self.assertEqual(model.fields_to_copy(names, ["skapad", "AREA"]), ["Namn"])
+    def test_copy_keeps_every_other_field_whatever_defaults_it_has(self):
+        names = ["OrgDataObjectGuid", "Namn", "Skapad", "Area", "Datafangstkalla", "Kategori"]
+        self.assertEqual(model.fields_to_copy(names), ["Namn", "Skapad", "Area", "Datafangstkalla", "Kategori"])
 
-    def test_copy_keeps_the_order_and_all_other_fields(self):
+    def test_copy_keeps_the_order_and_all_fields_without_a_key(self):
         self.assertEqual(model.fields_to_copy(["b", "a", "c"]), ["b", "a", "c"])
-
-    def test_own_note_names_the_number_of_parts(self):
-        item = model.SplitItem(scope=model.SPLIT_OWN, title="Bostadsområden", objects=1, parts=3)
-        note, check = model.split_note(item, lambda text: text)
-        self.assertEqual(note, "Your area becomes 3 parts. The layer allows only one area per object.")
-        self.assertEqual(check, "Split into 3 objects with the same data")
-
-    def test_own_note_for_several_objects(self):
-        item = model.SplitItem(scope=model.SPLIT_OWN, title="L", objects=2, parts=5)
-        note, check = model.split_note(item, lambda text: text)
-        self.assertIn("2 of your areas become several parts", note)
-        self.assertEqual(check, "Split into several objects with the same data")
 
     def test_neighbour_note_names_the_layer_and_needs_no_count(self):
         item = model.SplitItem(scope="umemap:fast", title="Fastigheter")
@@ -492,6 +480,80 @@ class PartSourceTests(unittest.TestCase):
     def test_entry_without_feature_id_number_is_left_alone(self):
         result = model.apply_part_sources([self._entry("new:x", None)], {-5: "guid-1"})
         self.assertIsNone(result[0].feature_id)
+
+
+class SmallPartTests(unittest.TestCase):
+    def test_thresholds(self):
+        self.assertEqual(model.SMALL_PART_AREA, 1.0)
+        self.assertEqual(model.SMALL_PART_HALF_WIDTH, 0.05)
+
+    def test_a_part_under_one_square_metre_is_small(self):
+        self.assertTrue(model.is_small_part(0.99, True))
+        self.assertFalse(model.is_small_part(1.0, True))
+
+    def test_a_part_that_does_not_survive_shrinking_is_small(self):
+        self.assertTrue(model.is_small_part(500.0, False))
+
+    def test_shrink_is_half_the_width_in_the_units_of_the_crs(self):
+        self.assertEqual(model.small_part_shrink(False), 0.05)
+        self.assertAlmostEqual(model.small_part_shrink(True), 0.05 / model.METERS_PER_DEGREE)
+
+    def test_parts_are_ordered_largest_first_and_ties_keep_their_order(self):
+        self.assertEqual(model.part_order([5.0, 30.0, 5.0, 12.0]), [1, 3, 0, 2])
+
+    def test_default_choices_keep_the_largest_remove_small_and_split_the_rest(self):
+        self.assertEqual(model.default_part_choices([False, False, True]),
+                         [model.PART_KEEP, model.PART_OWN, model.PART_REMOVE])
+
+    def test_the_largest_part_stays_even_if_it_is_small(self):
+        self.assertEqual(model.default_part_choices([True, True]), [model.PART_KEEP, model.PART_REMOVE])
+
+    def test_kept_parts_leave_out_the_small_ones(self):
+        self.assertEqual(model.kept_parts([False, True, False]), [0, 2])
+
+    def test_if_all_parts_are_small_the_first_is_kept(self):
+        self.assertEqual(model.kept_parts([True, True]), [0])
+        self.assertEqual(model.kept_parts([]), [])
+
+    def test_choices_that_fit_are_used_and_the_first_part_always_stays(self):
+        given = [model.PART_REMOVE, model.PART_OWN]
+        self.assertEqual(model.resolve_part_choices(given, [False, False]), [model.PART_KEEP, model.PART_OWN])
+
+    def test_choices_that_do_not_fit_give_the_defaults(self):
+        small = [False, True]
+        defaults = model.default_part_choices(small)
+        self.assertEqual(model.resolve_part_choices(None, small), defaults)
+        self.assertEqual(model.resolve_part_choices([model.PART_KEEP], small), defaults)
+        self.assertEqual(model.resolve_part_choices([model.PART_KEEP, "other", model.PART_OWN], small), defaults)
+
+    def test_counts(self):
+        self.assertEqual(model.count_part_choices([model.PART_KEEP, model.PART_OWN, model.PART_REMOVE,
+                                                   model.PART_REMOVE]), (1, 1, 2))
+
+    def test_summary_names_every_kind_that_is_there(self):
+        keep, own, remove = model.PART_KEEP, model.PART_OWN, model.PART_REMOVE
+        tr = lambda text: text  # noqa: E731
+        self.assertEqual(model.parts_summary([keep, own, remove, remove], tr),
+                         "Your area becomes 4 parts: 1 is kept, 1 becomes a separate object, 2 are removed.")
+        self.assertEqual(model.parts_summary([keep, own, own], tr),
+                         "Your area becomes 3 parts: 1 is kept, 2 become separate objects.")
+
+    def test_small_parts_text(self):
+        tr = lambda text: text  # noqa: E731
+        self.assertEqual(model.small_parts_text(1, tr), "1 small part (under 1 m2 or narrower than 10 cm) is removed.")
+        self.assertEqual(model.small_parts_text(3, tr),
+                         "3 small parts (under 1 m2 or narrower than 10 cm) are removed.")
+
+    def test_area_text(self):
+        tr = lambda text: text  # noqa: E731
+        self.assertEqual(model.format_area(12.345, tr), "12.3 m2")
+        self.assertEqual(model.format_area(12.345, tr, ","), "12,3 m2")
+        self.assertEqual(model.format_area(0.04, tr, ","), "< 0,1 m2")
+
+    def test_the_first_part_is_the_one_that_stays(self):
+        tr = lambda text: text  # noqa: E731
+        self.assertEqual(model.part_label(0, tr), "Part 1 (stays in the object)")
+        self.assertEqual(model.part_label(2, tr), "Part 3")
 
 
 class ExplanationTests(unittest.TestCase):

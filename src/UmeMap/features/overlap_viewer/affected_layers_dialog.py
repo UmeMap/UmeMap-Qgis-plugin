@@ -14,7 +14,7 @@ from html import escape
 from typing import Callable, Dict, List, Optional
 
 from qgis.core import Qgis, QgsProject, QgsVectorLayer
-from qgis.PyQt.QtCore import QSize, Qt, QTimer, pyqtSignal
+from qgis.PyQt.QtCore import QLocale, QSize, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -26,10 +26,11 @@ from ...ui.utils import log
 from .icons import material_icon, material_pixmap
 from .layer_placement import add_below
 from .overlap_model import (
-    ACTION_CLIP_MINE, ACTION_CLIP_THEIRS, SPLIT_OWN, AffectedLayer, Overlap, SplitItem, action_description,
+    ACTION_CLIP_MINE, ACTION_CLIP_THEIRS, PART_REMOVE, SPLIT_OWN, AffectedLayer, Overlap, SplitItem, action_description,
     action_explanation, affected_layers, allowed_actions, is_edited_layer, object_count_text, own_layer_count_text,
-    sanitize_choices, save_notice, split_note,
+    parts_summary, resolve_part_choices, sanitize_choices, save_notice, small_parts_text, split_note,
 )
+from .parts_widget import PartHighlighter, PartsTable
 from .project_layers import project_wfs_layers
 
 STEP_COUNT = 3
@@ -108,6 +109,11 @@ def _stylesheet(theme: _Theme) -> str:
     background: transparent; }}
 {d} QListWidget#layerList {{ background: palette(base); border: 1px solid {theme.soft_border};
     border-radius: 8px; outline: 0; }}
+{d} QTableWidget#partsTable {{ background: transparent; border: 0; outline: 0;
+    selection-background-color: {theme.tint}; selection-color: palette(text); }}
+{d} QTableWidget#partsTable QComboBox {{ padding: 2px 8px; min-height: 18px; }}
+{d} QTableWidget#partsTable::item {{ padding: 0 6px; border: 0; }}
+{d} QTableWidget#partsTable::item:selected {{ background: {theme.tint}; color: palette(text); }}
 {d} QFrame#card {{ background: palette(base); border: 1px solid {theme.soft_border}; border-radius: 8px; }}
 {d} QFrame#info {{ background: {theme.tint}; border: 1px solid rgba(0,160,30,0.35); border-radius: 8px; }}
 {d} QFrame#warning {{ background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.55);
@@ -251,20 +257,23 @@ class AffectedLayersDialog(QDialog):
 
     The dialog does not take focus from the map, and is reused: set_overlaps replaces its content
     and goes back to step 1. execute_requested is emitted with the choice per layer (layer identity
-    to action) and the split choices (scope to True if parts may become separate objects) when the
-    user clicks Perform; layers that are to be clipped and are not in the map
-    have been added by then.
+    to action), the split choices of the neighbour layers (identity to True if the parts of an area may become
+    separate objects) and the choice per part of the edited areas (object key to the choice of each part, the
+    largest first) when the user clicks Perform; layers that are to be clipped and are not in the map have
+    been added by then.
     """
 
-    execute_requested = pyqtSignal(dict, dict)
+    execute_requested = pyqtSignal(dict, dict, dict)
 
-    def __init__(self, tr: Callable[[str], str], parent=None):
+    def __init__(self, tr: Callable[[str], str], parent=None, canvas=None):
         """
         :param tr: Translation function
         :param parent: Parent widget
+        :param canvas: The map canvas, where a part is shown when its row in the table is pointed at
         """
         super().__init__(parent)
         self._tr = tr
+        self._highlighter = PartHighlighter(canvas, self._edited_crs)
         self._wfs_url = ""
         self._authcfg = ""
         self._edited_layer_id = ""
@@ -275,6 +284,9 @@ class AffectedLayersDialog(QDialog):
         self._split_preview: Optional[Callable[[Dict[str, str]], List[SplitItem]]] = None
         self._split_checks: Dict[str, QCheckBox] = {}
         self._splits: Dict[str, bool] = {}
+        self._part_choices: Dict[str, List[str]] = {}
+        self._part_tables: Dict[str, PartsTable] = {}
+        self._part_rows: Dict[str, list] = {}
         self._added_count = 0
         self._choices: Dict[str, str] = {}
         self._busy = False
@@ -399,6 +411,7 @@ class AffectedLayersDialog(QDialog):
         self._set_final(False)
         self._choices = {}
         self._splits = {}
+        self._part_choices = {}
         self._added_count = 0
         self._combos.clear()
         self._go_to(0)
@@ -407,6 +420,7 @@ class AffectedLayersDialog(QDialog):
         """Forget the choices when the dialog is hidden, so the next time starts from step 1."""
         self._warning.hide()
         self._reset()
+        self._highlighter.clear()
         super().hideEvent(event)
 
     def _build_layers_page(self, intro: QLabel) -> QWidget:
@@ -701,8 +715,13 @@ class AffectedLayersDialog(QDialog):
         self._warning.hide()
         self._go_to(self._pages.currentIndex() + step)
 
+    def _edited_crs(self):
+        edited_layer = QgsProject.instance().mapLayer(self._edited_layer_id)
+        return edited_layer.crs() if edited_layer else None
+
     def _fill_summary(self) -> None:
         """One card per layer in two groups, the notes about parts that can be split, then the note about saving."""
+        self._highlighter.clear()
         _clear(self._summary_layout)
         choices = sanitize_choices(self._layers, self._choices, self._edited_type_name)
         for title, layers in self._sections():
@@ -711,16 +730,54 @@ class AffectedLayersDialog(QDialog):
                 self._summary_layout.addWidget(self._summary_card(layer, choices[layer.identity]))
 
         self._split_checks.clear()
+        self._part_tables.clear()
         items = self._split_preview(choices) if self._split_preview is not None else []
         for item in items:
-            # A neighbour layer is only changed if its areas are clipped
-            if item.scope == SPLIT_OWN or choices.get(item.scope) == ACTION_CLIP_THEIRS:
+            if item.scope == SPLIT_OWN:
+                self._summary_layout.addWidget(self._parts_box(item))
+            elif choices.get(item.scope) == ACTION_CLIP_THEIRS:  # a neighbour layer is only changed if clipped
                 self._summary_layout.addWidget(self._split_option(item))
 
         notice = save_notice(self._layers, choices, self._tr, self._edited_title(),
                              self._edited_type_name, emphasis=lambda name: f"<b>{escape(name)}</b>")
         if notice:
             self._summary_layout.addWidget(self._info_box(notice))
+
+    def _parts_box(self, item: SplitItem) -> QFrame:
+        """An info box with a table of the parts the edited areas are cut into, and a choice per part."""
+        self._summary_line = _wrapped_label()
+        self._small_line = _wrapped_label("", "muted")
+        below: List[QWidget] = [self._small_line]
+        decimal_point = QLocale().decimalPoint()
+        for number, parts in enumerate(item.objects, start=1):
+            if len(item.objects) > 1:
+                below.append(_muted_label(self._tr("Area {0}").format(number)))
+            small = [part.small for part in parts.parts]
+            choices = resolve_part_choices(self._part_choices.get(parts.key), small)
+            table = PartsTable(parts.parts, choices, self._tr, decimal_point)
+            table.changed.connect(self._update_parts_texts)
+            table.highlighted.connect(self._highlighter.show)
+            self._part_tables[parts.key] = table
+            below.append(table)
+        self._part_rows = {parts.key: parts.parts for parts in item.objects}
+        box = self._info_box_with(self._summary_line, *below)
+        self._update_parts_texts()
+        return box
+
+    def _update_parts_texts(self) -> None:
+        """Show what the choices in the table add up to, and remember them."""
+        all_choices: List[str] = []
+        removed_small = 0
+        for key, table in self._part_tables.items():
+            choices = table.choices()
+            self._part_choices[key] = choices
+            all_choices.extend(choices)
+            removed_small += sum(1 for part, choice in zip(self._part_rows[key], choices)
+                                 if part.small and choice == PART_REMOVE)
+        self._summary_line.setText(parts_summary(all_choices, self._tr))
+        self._small_line.setText(small_parts_text(removed_small, self._tr) if removed_small else "")
+        self._small_line.setVisible(bool(removed_small))
+        self._grow_to_fit()
 
     def _split_option(self, item: SplitItem) -> QFrame:
         """An info box that offers to make the parts of an area separate objects, with a checkbox."""
@@ -747,6 +804,8 @@ class AffectedLayersDialog(QDialog):
 
     def _go_to(self, index: int) -> None:
         index = max(0, min(index, STEP_COUNT - 1))
+        if index != 2:
+            self._highlighter.clear()
         if index == 1:
             self._fill_choices()
         if index == 2:
@@ -776,4 +835,7 @@ class AffectedLayersDialog(QDialog):
         for layer in self._layers:
             if choices[layer.identity] == ACTION_CLIP_THEIRS and not layer.in_map:
                 self._add_to_map(layer)
-        self.execute_requested.emit(choices, {scope: check.isChecked() for scope, check in self._split_checks.items()})
+        self._highlighter.clear()
+        splits = {scope: check.isChecked() for scope, check in self._split_checks.items()}
+        parts = {key: table.choices() for key, table in self._part_tables.items()}
+        self.execute_requested.emit(choices, splits, parts)

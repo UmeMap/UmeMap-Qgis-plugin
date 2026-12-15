@@ -7,7 +7,7 @@ Nothing here imports QGIS, so the logic can be tested without a QGIS installatio
 
 import json
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote, urlsplit
 
 # Attributes that carry the primary key of a feature loaded through the QGIS WFS provider, in the order
@@ -22,6 +22,16 @@ MIN_EXTENT_SIZE_DEGREES = 0.00005
 
 # Polygon parts smaller than this (m2) are thrown away after the overlap has been trimmed off
 MIN_SLIVER_AREA = 0.01
+
+# A polygon part is small, and proposed for removal, if it is smaller than this (m2) or does not survive
+# being shrunk by half the width (m), i.e. it is narrower than 10 cm
+SMALL_PART_AREA = 1.0
+SMALL_PART_HALF_WIDTH = 0.05
+
+# What happens to a part of an area that was cut in several: it stays in the object, it becomes an object, or it goes
+PART_KEEP = "keep"
+PART_OWN = "own"
+PART_REMOVE = "remove"
 
 # Scope of the split choice that belongs to the edited area; a neighbour layer's scope is its identity
 SPLIT_OWN = "own"
@@ -123,17 +133,95 @@ def decide_trim(part_count: int, layer_is_multipart: bool, allow_split: bool = F
     return TRIM_OK
 
 
-def fields_to_copy(field_names: Iterable[str], generated: Iterable[str] = ()) -> List[str]:
+def fields_to_copy(field_names: Iterable[str]) -> List[str]:
     """
-    The attributes a new object made from a part of another object gets a copy of.
+    The attributes a new object made from a part of another object gets a copy of: all but the primary key.
 
-    The primary key and the attributes the data source fills in itself are left out, so they get new values.
-
-    :param field_names: Attribute names of the layer
-    :param generated: Names of the attributes that have a default value clause in the data source
+    The server gives the primary key of a new object its own value.
     """
-    skipped = {name.lower() for name in FEATURE_ID_FIELDS} | {name.lower() for name in generated}
+    skipped = {name.lower() for name in FEATURE_ID_FIELDS}
     return [name for name in field_names if name.lower() not in skipped]
+
+
+def small_part_shrink(crs_is_geographic: bool) -> float:
+    """The distance to shrink a part by to see if it is narrower than 10 cm, in the units of the CRS."""
+    return SMALL_PART_HALF_WIDTH / METERS_PER_DEGREE if crs_is_geographic else SMALL_PART_HALF_WIDTH
+
+
+def is_small_part(area: float, survives_shrink: bool) -> bool:
+    """True if a part is smaller than 1 m2 or is gone when shrunk by half the least width (narrower than 10 cm)."""
+    return area < SMALL_PART_AREA or not survives_shrink
+
+
+def part_order(areas: Sequence[float]) -> List[int]:
+    """Indexes of the parts with the largest first; parts of the same area keep their order."""
+    return sorted(range(len(areas)), key=lambda index: -areas[index])
+
+
+def kept_parts(small: Sequence[bool]) -> List[int]:
+    """Indexes of the parts that are left when the small ones are removed; the first part if all are small."""
+    kept = [index for index, is_small in enumerate(small) if not is_small]
+    return kept or ([0] if small else [])
+
+
+def default_part_choices(small: Sequence[bool]) -> List[str]:
+    """
+    The choice per part, with the largest part first: it stays in the object, small parts go, the others
+    become objects of their own.
+    """
+    return [PART_KEEP if index == 0 else PART_REMOVE if is_small else PART_OWN
+            for index, is_small in enumerate(small)]
+
+
+def resolve_part_choices(given: Optional[Sequence[str]], small: Sequence[bool]) -> List[str]:
+    """The choices the user made if they fit the parts, otherwise the default choices; the first part always stays."""
+    defaults = default_part_choices(small)
+    valid = given is not None and len(given) == len(defaults) and all(
+        choice in (PART_OWN, PART_REMOVE) for choice in given[1:])
+    if not valid:
+        return defaults
+    return [PART_KEEP] + list(given[1:])
+
+
+def count_part_choices(choices: Iterable[str]) -> Tuple[int, int, int]:
+    """(parts that stay, parts that become objects, parts that are removed)."""
+    choices = list(choices)
+    return choices.count(PART_KEEP), choices.count(PART_OWN), choices.count(PART_REMOVE)
+
+
+def parts_summary(choices: Sequence[str], tr: Callable[[str], str]) -> str:
+    """The line above the table of parts, e.g. "Your area becomes 3 parts: 1 is kept, 2 are removed."."""
+    keep, own, remove = count_part_choices(choices)
+    pieces = []
+    if keep:
+        pieces.append(tr("1 is kept") if keep == 1 else tr("{0} are kept").format(keep))
+    if own:
+        pieces.append(tr("1 becomes a separate object") if own == 1
+                      else tr("{0} become separate objects").format(own))
+    if remove:
+        pieces.append(tr("1 is removed") if remove == 1 else tr("{0} are removed").format(remove))
+    return tr("Your area becomes {0} parts: {1}.").format(len(choices), ", ".join(pieces))
+
+
+def small_parts_text(count: int, tr: Callable[[str], str]) -> str:
+    """The note that small parts are removed."""
+    if count == 1:
+        return tr("1 small part (under 1 m2 or narrower than 10 cm) is removed.")
+    return tr("{0} small parts (under 1 m2 or narrower than 10 cm) are removed.").format(count)
+
+
+def format_area(area: float, tr: Callable[[str], str], decimal_point: str = ".") -> str:
+    """An area in m2 with one decimal, or "< 0.1 m2" for a very small one."""
+    if area < 0.05:
+        return tr("< 0.1 m2").replace(".", decimal_point)
+    return tr("{0} m2").format(f"{area:.1f}".replace(".", decimal_point))
+
+
+def part_label(index: int, tr: Callable[[str], str]) -> str:
+    """The name of a part in the table; the first part is the one that stays in the object."""
+    if index == 0:
+        return tr("Part {0} (stays in the object)").format(index + 1)
+    return tr("Part {0}").format(index + 1)
 
 
 def is_edited_layer(layer: "AffectedLayer", edited_type_name: str) -> bool:
@@ -143,22 +231,30 @@ def is_edited_layer(layer: "AffectedLayer", edited_type_name: str) -> bool:
 
 
 @dataclass
+class PartRow:
+    """One part of an area that was cut in several."""
+    area: float  # m2
+    small: bool
+    geometry: Any = None  # the part, in the CRS of the edited layer; shown in the map when the row is selected
+
+
+@dataclass
+class ObjectParts:
+    """The parts of one edited object, the largest first."""
+    key: str
+    parts: List[PartRow]
+
+
+@dataclass
 class SplitItem:
     """The edited area or a neighbour layer where clipping can leave several parts in a layer for single parts."""
     scope: str  # SPLIT_OWN for the edited area, otherwise the identity of the neighbour layer
     title: str  # name of the layer
-    objects: int = 0  # how many objects become several parts; not known for a neighbour layer
-    parts: int = 0  # how many parts they become in all; not known for a neighbour layer
+    objects: List[ObjectParts] = field(default_factory=list)  # the edited objects that become several parts
 
 
 def split_note(item: SplitItem, tr: Callable[[str], str]) -> Tuple[str, str]:
-    """The note and the text of the checkbox that offer to make the parts separate objects."""
-    if item.scope == SPLIT_OWN:
-        if item.objects == 1:
-            return (tr("Your area becomes {0} parts. The layer allows only one area per object.").format(item.parts),
-                    tr("Split into {0} objects with the same data").format(item.parts))
-        return (tr("{0} of your areas become several parts. The layer allows only one area per object.").format(
-            item.objects), tr("Split into several objects with the same data"))
+    """The note and the text of the checkbox that offer to split the areas of a neighbour layer."""
     return (tr("{0} allows only one area per object. Areas that become several parts can be split.").format(
         item.title), tr("Split areas that become several parts into several objects with the same data"))
 
