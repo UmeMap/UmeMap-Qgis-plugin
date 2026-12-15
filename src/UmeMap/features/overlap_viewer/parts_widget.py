@@ -12,9 +12,12 @@ from qgis.core import (
     Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsProject, QgsWkbTypes,
 )
 from qgis.gui import QgsRubberBand
-from qgis.PyQt.QtCore import Qt, pyqtSignal
+from qgis.PyQt.QtCore import QEvent, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor
-from qgis.PyQt.QtWidgets import QAbstractItemView, QComboBox, QHeaderView, QTableWidget, QTableWidgetItem
+from qgis.PyQt.QtWidgets import (
+    QAbstractItemView, QComboBox, QHeaderView, QListView, QStyle, QStyledItemDelegate, QTableWidget,
+    QTableWidgetItem,
+)
 
 from .overlap_model import PART_KEEP, PART_OWN, PART_REMOVE, PartRow, format_area, part_label
 
@@ -32,6 +35,23 @@ HIGHLIGHT_LINE = QColor(0, 110, 30)
 HIGHLIGHT_WIDTH = 3
 
 
+class _RowBackgroundDelegate(QStyledItemDelegate):
+    """Paints the background of the shown row in every cell, and ignores the selection and hover look."""
+
+    def __init__(self, table: "PartsTable"):
+        super().__init__(table)
+        self._table = table
+
+    def paint(self, painter, option, index) -> None:
+        """Fill the cell when its row is the shown one, then draw it without the selected or hover state."""
+        if index.row() == self._table.shown_row():
+            painter.fillRect(option.rect, self._table.row_color())
+        plain = type(option)(option)
+        plain.state &= ~QStyle.StateFlag.State_Selected
+        plain.state &= ~QStyle.StateFlag.State_MouseOver
+        super().paint(painter, plain, index)
+
+
 class PartsTable(QTableWidget):
     """A compact table with one row per part: its name, its area and the choice for it."""
 
@@ -39,16 +59,19 @@ class PartsTable(QTableWidget):
     highlighted = pyqtSignal(object)  # the geometry of the part to show, or None
 
     def __init__(self, parts: List[PartRow], choices: List[str], tr: Callable[[str], str],
-                 decimal_point: str = ".", parent=None):
+                 decimal_point: str = ".", row_color: Optional[QColor] = None, parent=None):
         """
         :param parts: The parts, the largest first
         :param choices: The choice per part, the same order; the first one is PART_KEEP
         :param tr: Translation function
         :param decimal_point: The decimal separator of the area
+        :param row_color: The background of the row whose part is shown in the map
         :param parent: Parent widget
         """
         super().__init__(len(parts), 3, parent)
         self._parts = parts
+        self._row_color = row_color if row_color is not None else QColor(0, 160, 30, 36)
+        self._shown_row: Optional[int] = None
         self._combos: List[Optional[QComboBox]] = []
         self.setObjectName("partsTable")
         self.horizontalHeader().hide()
@@ -66,6 +89,7 @@ class PartsTable(QTableWidget):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
+        self.setItemDelegate(_RowBackgroundDelegate(self))
         self.setFixedHeight(ROW_HEIGHT * len(parts) + 2 * self.frameWidth())
 
         for row, (part, choice) in enumerate(zip(parts, choices)):
@@ -77,21 +101,43 @@ class PartsTable(QTableWidget):
                 self._combos.append(None)
                 continue
             combo = QComboBox()
+            # A plain list view with the styled delegate, so the style sheet paints the rows on every platform
+            view = QListView()
+            view.setItemDelegate(QStyledItemDelegate(view))
+            combo.setView(view)
             combo.addItem(tr("Own object"), PART_OWN)
             combo.addItem(tr("Remove"), PART_REMOVE)
             combo.setCurrentIndex(max(0, combo.findData(choice)))
             combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)  # focus on show would select this row
             combo.currentIndexChanged.connect(lambda _index, number=row: self._on_choice(number))
+            combo.setProperty("partRow", row)
+            combo.installEventFilter(self)
             self.setCellWidget(row, 2, combo)
             self._combos.append(combo)
 
-        self.cellEntered.connect(lambda row, _column: self.highlighted.emit(self._parts[row].geometry))
+        self.cellEntered.connect(lambda row, _column: self._show_row(row))
         self.clearSelection()
         self.itemSelectionChanged.connect(self._show_selected)
 
     def choices(self) -> List[str]:
         """The choice per part, with the part that stays first."""
         return [PART_KEEP] + [combo.currentData() for combo in self._combos[1:]]
+
+    def shown_row(self) -> Optional[int]:
+        """The row whose part is shown in the map, or None."""
+        return self._shown_row
+
+    def row_color(self) -> QColor:
+        """The background of the shown row."""
+        return self._row_color
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt override
+        """Show the part of a row when the pointer enters the combo box in it."""
+        if event.type() == QEvent.Type.Enter and isinstance(watched, QComboBox):
+            row = watched.property("partRow")
+            if row is not None:
+                self._show_row(int(row))
+        return super().eventFilter(watched, event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802 - Qt override
         """Show the selected part again, or none, when the pointer leaves the table."""
@@ -100,7 +146,13 @@ class PartsTable(QTableWidget):
 
     def _show_selected(self) -> None:
         rows = self.selectionModel().selectedRows() if self.selectionModel() is not None else []
-        self.highlighted.emit(self._parts[rows[0].row()].geometry if rows else None)
+        self._show_row(rows[0].row() if rows else None)
+
+    def _show_row(self, row: Optional[int]) -> None:
+        """Give the row its background and show its part in the map; None shows nothing."""
+        self._shown_row = row
+        self.viewport().update()
+        self.highlighted.emit(self._parts[row].geometry if row is not None else None)
 
     def _on_choice(self, row: int) -> None:
         self.selectRow(row)

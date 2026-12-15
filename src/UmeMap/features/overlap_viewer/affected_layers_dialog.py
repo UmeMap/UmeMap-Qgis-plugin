@@ -63,6 +63,7 @@ class _Theme:
     border: str
     soft_border: str
     tint: str
+    tint_color: QColor
     hover: str
     muted_css: str
 
@@ -81,7 +82,8 @@ def _theme() -> _Theme:
     return _Theme(
         accent_text=QColor(ACCENT_TEXT_DARK if dark else ACCENT_TEXT_LIGHT), muted=muted,
         border="rgba(128,128,128,0.45)", soft_border="rgba(128,128,128,0.28)",
-        tint="rgba(0,160,30,0.14)", hover="rgba(0,160,30,0.10)", muted_css=_rgba(muted))
+        tint="rgba(0,160,30,0.14)", tint_color=QColor(0, 160, 30, 36), hover="rgba(0,160,30,0.10)",
+        muted_css=_rgba(muted))
 
 
 def _stylesheet(theme: _Theme) -> str:
@@ -112,11 +114,9 @@ def _stylesheet(theme: _Theme) -> str:
     background: transparent; }}
 {d} QListWidget#layerList {{ background: palette(base); border: 1px solid {theme.soft_border};
     border-radius: 8px; outline: 0; }}
-{d} QTableWidget#partsTable {{ background: transparent; border: 0; outline: 0;
-    selection-background-color: {theme.tint}; selection-color: palette(text); }}
+{d} QTableWidget#partsTable {{ background: transparent; border: 0; outline: 0; }}
 {d} QTableWidget#partsTable QComboBox {{ padding: 2px 8px; min-height: 18px; }}
 {d} QTableWidget#partsTable::item {{ padding: 0 6px; border: 0; }}
-{d} QTableWidget#partsTable::item:selected {{ background: {theme.tint}; color: palette(text); }}
 {d} QFrame#card {{ background: palette(base); border: 1px solid {theme.soft_border}; border-radius: 8px; }}
 {d} QFrame#info {{ background: {theme.tint}; border: 1px solid rgba(0,160,30,0.35); border-radius: 8px; }}
 {d} QFrame#warning {{ background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.55);
@@ -777,7 +777,7 @@ class AffectedLayersDialog(QDialog):
             small = [part.small for part in parts.parts]
             areas = [part.area for part in parts.parts]
             choices = resolve_part_choices(self._part_choices.get(parts.key), small, areas)
-            table = PartsTable(parts.parts, choices, self._tr, decimal_point)
+            table = PartsTable(parts.parts, choices, self._tr, decimal_point, self._theme.tint_color)
             table.changed.connect(self._update_parts_texts)
             table.highlighted.connect(self._highlighter.show)
             self._part_tables[parts.key] = table
