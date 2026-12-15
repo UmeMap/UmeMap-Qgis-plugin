@@ -6,7 +6,7 @@ Nothing here imports QGIS, so the logic can be tested without a QGIS installatio
 """
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
@@ -144,11 +144,11 @@ def is_edited_layer(layer: "AffectedLayer", edited_type_name: str) -> bool:
 
 @dataclass
 class SplitItem:
-    """An edited area or a neighbour layer where clipping leaves several parts in a layer for single parts."""
+    """The edited area or a neighbour layer where clipping can leave several parts in a layer for single parts."""
     scope: str  # SPLIT_OWN for the edited area, otherwise the identity of the neighbour layer
     title: str  # name of the layer
-    objects: int  # how many objects become several parts
-    parts: int  # how many parts they become in all
+    objects: int = 0  # how many objects become several parts; not known for a neighbour layer
+    parts: int = 0  # how many parts they become in all; not known for a neighbour layer
 
 
 def split_note(item: SplitItem, tr: Callable[[str], str]) -> Tuple[str, str]:
@@ -159,8 +159,25 @@ def split_note(item: SplitItem, tr: Callable[[str], str]) -> Tuple[str, str]:
                     tr("Split into {0} objects with the same data").format(item.parts))
         return (tr("{0} of your areas become several parts. The layer allows only one area per object.").format(
             item.objects), tr("Split into several objects with the same data"))
-    return (tr("{0}: {1} becomes several parts. The layer allows only one area per object.").format(
-        item.title, object_count_text(item.objects, tr)), tr("Split into several objects with the same data"))
+    return (tr("{0} allows only one area per object. Areas that become several parts can be split.").format(
+        item.title), tr("Split areas that become several parts into several objects with the same data"))
+
+
+def apply_part_sources(entries: Iterable[SnapshotEntry], sources: Mapping[int, str]) -> List[SnapshotEntry]:
+    """
+    Give the new objects that are parts of an existing object the primary key of that object.
+
+    The server then leaves the stored version of the existing object out when it looks for overlaps,
+    so a part does not overlap the object it was cut from. The key of an entry stays as it is.
+
+    :param entries: Entries from the snapshot
+    :param sources: Feature id of a new part to the primary key of the object it was cut from
+    """
+    result: List[SnapshotEntry] = []
+    for entry in entries:
+        source = sources.get(entry.fid) if entry.feature_id is None and entry.fid is not None else None
+        result.append(replace(entry, feature_id=source) if source else entry)
+    return result
 
 
 def plan_trim(objects: Iterable[Tuple[str, Optional[int], List[Overlap]]],

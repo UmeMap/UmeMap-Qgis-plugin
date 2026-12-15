@@ -459,11 +459,39 @@ class SplitTests(unittest.TestCase):
         self.assertIn("2 of your areas become several parts", note)
         self.assertEqual(check, "Split into several objects with the same data")
 
-    def test_neighbour_note_names_the_layer(self):
-        item = model.SplitItem(scope="umemap:fast", title="Fastigheter", objects=1, parts=2)
-        note, _ = model.split_note(item, lambda text: text)
-        self.assertEqual(note, "Fastigheter: 1 object becomes several parts. The layer allows only one area per "
-                               "object.")
+    def test_neighbour_note_names_the_layer_and_needs_no_count(self):
+        item = model.SplitItem(scope="umemap:fast", title="Fastigheter")
+        note, check = model.split_note(item, lambda text: text)
+        self.assertEqual(note, "Fastigheter allows only one area per object. Areas that become several parts can "
+                               "be split.")
+        self.assertEqual(check, "Split areas that become several parts into several objects with the same data")
+
+
+class PartSourceTests(unittest.TestCase):
+    @staticmethod
+    def _entry(key, fid, feature_id=None):
+        return model.SnapshotEntry(key=key, feature_id=feature_id, geometry=SQUARE, fid=fid)
+
+    def test_new_part_gets_the_key_of_its_source(self):
+        result = model.apply_part_sources([self._entry("new:-5", -5)], {-5: "guid-1"})
+        self.assertEqual(result[0].feature_id, "guid-1")
+        self.assertEqual(result[0].key, "new:-5")
+        self.assertEqual(result[0].fid, -5)
+
+    def test_other_entries_are_left_alone(self):
+        entries = [self._entry("new:-6", -6), self._entry("guid-2", 7, "guid-2")]
+        result = model.apply_part_sources(entries, {-5: "guid-1", 7: "guid-9"})
+        self.assertIsNone(result[0].feature_id)
+        self.assertEqual(result[1].feature_id, "guid-2")
+
+    def test_entries_are_not_changed_in_place(self):
+        entry = self._entry("new:-5", -5)
+        model.apply_part_sources([entry], {-5: "guid-1"})
+        self.assertIsNone(entry.feature_id)
+
+    def test_entry_without_feature_id_number_is_left_alone(self):
+        result = model.apply_part_sources([self._entry("new:x", None)], {-5: "guid-1"})
+        self.assertIsNone(result[0].feature_id)
 
 
 class ExplanationTests(unittest.TestCase):

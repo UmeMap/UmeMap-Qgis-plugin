@@ -11,7 +11,7 @@ answer (see drop_clipped_overlaps).
 """
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional
 
 from qgis.core import (
     Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeatureRequest, QgsGeometry, QgsProject,
@@ -38,6 +38,7 @@ class NeighbourReport:
     empty: int = 0
     split: int = 0
     divided: int = 0  # objects whose parts became separate objects
+    part_sources: Dict[int, str] = field(default_factory=dict)  # new part feature id to the key of its source
     failed: int = 0
     not_found: int = 0
     no_overlap: int = 0
@@ -199,13 +200,22 @@ def _apply(layer: QgsVectorLayer, changes: list, was_editable: bool, command_tex
     changed = 0
     try:
         for feature, geometry, extra_parts in changes:
-            if layer.changeGeometry(feature.id(), geometry):
-                changed += 1
-                if extra_parts:
-                    add_part_features(layer, feature, extra_parts)
-                    report.divided += 1
-            else:
+            if not layer.changeGeometry(feature.id(), geometry):
                 report.failed += 1
+                continue
+            changed += 1
+            if extra_parts:
+                if add_part_features(layer, feature, extra_parts, report.part_sources) < len(extra_parts):
+                    # A part is missing: revert everything in the layer rather than leave an area incomplete
+                    layer.destroyEditCommand()
+                    report.failed += len(changes)
+                    report.divided = 0
+                    report.part_sources.clear()
+                    report.fids.clear()
+                    if not was_editable:
+                        layer.rollBack()
+                    return
+                report.divided += 1
     except Exception:
         layer.destroyEditCommand()
         raise
@@ -216,25 +226,6 @@ def _apply(layer: QgsVectorLayer, changes: list, was_editable: bool, command_tex
         return
     layer.endEditCommand()
     report.clipped = changed
-
-
-def preview_split(layer: Optional[QgsVectorLayer], overlaps: List[Overlap],
-                  edited_geometry: Callable[[str], Optional[QgsGeometry]],
-                  edited_crs: QgsCoordinateReferenceSystem) -> Tuple[int, int]:
-    """
-    Without changing anything: how many objects of a single-part neighbour layer would become several parts
-    when the edited areas are cut off, and how many parts that is in all.
-    """
-    if layer is None or QgsWkbTypes.isMultiType(layer.wkbType()):
-        return 0, 0
-    by_id, _ = neighbour_ids(overlaps)
-    pk_field = pick_pk_field(layer.fields().names())
-    if pk_field is None or not by_id:
-        return 0, 0
-    changes = _changes(layer, pk_field, by_id, overlaps, edited_geometry, edited_crs, NeighbourReport(title=""),
-                       allow_split=True)
-    divided = [extra for _, _, extra in changes if extra]
-    return len(divided), sum(1 + len(extra) for extra in divided)
 
 
 def drop_clipped_overlaps(overlaps: List[Overlap], edited_layer: QgsVectorLayer,

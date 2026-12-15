@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set
 
-from qgis.core import Qgis, QgsDataSourceUri, QgsMapLayer, QgsProject, QgsVectorLayer
+from qgis.core import Qgis, QgsDataSourceUri, QgsMapLayer, QgsProject, QgsVectorLayer, QgsWkbTypes
 from qgis.PyQt.QtCore import QEventLoop, QTimer
 from qgis.PyQt.QtWidgets import QAction, QApplication
 
@@ -36,11 +36,11 @@ from ...core.wfs_utils import parse_wfs_data_source
 from ...ui.utils import log
 from .affected_layers_dialog import AffectedLayersDialog
 from .overlap_client import OverlapRequest, start_overlap_request
-from .overlap_clip_neighbours import NeighbourReport, clip_neighbours, drop_clipped_overlaps, preview_split
+from .overlap_clip_neighbours import NeighbourReport, clip_neighbours, drop_clipped_overlaps
 from .overlap_layer import OverlapLayer
 from .overlap_model import (
     SPLIT_OWN, Backoff, NeighbourStep, Overlap, OverlapStore, PendingEdits, RequestSequence, SeenResults, SnapshotEntry,
-    SplitItem, affected_layers, build_plan, filter_objects, host_of, merge_entries, plan_trim,
+    SplitItem, affected_layers, apply_part_sources, build_plan, filter_objects, host_of, merge_entries, plan_trim,
 )
 from .overlap_trim import TrimReport, preview_parts, trim_overlaps
 from .project_layers import find_wfs_layer, project_wfs_layers
@@ -85,6 +85,8 @@ class OverlapWatcher:
         self._view_layer_id: Optional[str] = None
         # Neighbour layer id to (primary key to feature id) of the objects clipped in its edit buffer
         self._clipped: Dict[str, Dict[str, int]] = {}
+        # Layer id to (feature id of a new part to the primary key of the object it was cut from)
+        self._part_sources: Dict[str, Dict[int, str]] = {}
         # Edited layers whose answers had overlaps left out because a neighbour layer was clipped
         self._filtered: Set[str] = set()
 
@@ -139,6 +141,7 @@ class OverlapWatcher:
             except (TypeError, RuntimeError):  # nosec B110
                 pass
         self._clipped.pop(layer_id, None)
+        self._part_sources.pop(layer_id, None)
         self._forget_layer(layer_id)
 
     def unregister_all(self) -> None:
@@ -244,6 +247,7 @@ class OverlapWatcher:
             self._cancel_request(layer_id, watched)
         self._sequence.invalidate(layer_id)
         self._clipped.pop(layer_id, None)
+        self._part_sources.pop(layer_id, None)
         self._forget_layer(layer_id)
         self._recheck_filtered(layer_id)
 
@@ -289,6 +293,9 @@ class OverlapWatcher:
 
         added, changed = watched.pending.take()
         alive = unsaved_fids(layer)
+        sources = self._part_sources.get(layer_id)
+        if sources:
+            self._part_sources[layer_id] = {fid: key for fid, key in sources.items() if fid in alive}
         added = [fid for fid in added if fid in alive]
         changed = [fid for fid in changed if fid in alive]
         wfs_url, type_name = parse_wfs_data_source(layer)
@@ -299,7 +306,7 @@ class OverlapWatcher:
         if self._backoff.blocked(host, time.monotonic()):
             return
 
-        entries = build_entries(layer, added, changed)
+        entries = apply_part_sources(build_entries(layer, added, changed), self._part_sources.get(layer_id, {}))
         if not entries:
             return
 
@@ -415,7 +422,12 @@ class OverlapWatcher:
         self._notify_availability()
 
     def _split_items(self, choices: dict) -> List[SplitItem]:
-        """Without changing anything: where clipping would leave several parts in a layer for single parts."""
+        """
+        Where clipping can leave several parts in a layer for single parts.
+
+        The edited area is worked out here. A neighbour layer is not read, which would block QGIS while the
+        server answers, so it only says whether the layer holds single parts.
+        """
         layer_id = self._view_layer_id
         layer = QgsProject.instance().mapLayer(layer_id) if layer_id else None
         if not isinstance(layer, QgsVectorLayer) or not layer.isEditable():
@@ -425,22 +437,18 @@ class OverlapWatcher:
         objects = self._store.objects(layer_id)
         plan = build_plan(affected_layers(overlaps, project_wfs_layers(), wfs_url or ""), choices, overlaps,
                           type_name or "")
-        key_fids = {key: fid for key, fid, _ in objects}
 
         items: List[SplitItem] = []
         for kind, payload in plan.steps():
             if kind == "neighbour":
                 neighbour = find_wfs_layer(wfs_url or "", payload.type_name, layer_id)
-                count, parts = preview_split(
-                    neighbour, payload.overlaps, lambda key: self._edited_geometry(layer, key_fids.get(key)),
-                    layer.crs())
-                scope, title = payload.identity, payload.title
+                if neighbour is not None and not QgsWkbTypes.isMultiType(neighbour.wkbType()):
+                    items.append(SplitItem(scope=payload.identity, title=payload.title))
             else:
                 targets, _ = plan_trim(filter_objects(objects, payload), unsaved_fids(layer))
                 count, parts = preview_parts(layer, targets)
-                scope, title = SPLIT_OWN, layer.name()
-            if count:
-                items.append(SplitItem(scope=scope, title=title, objects=count, parts=parts))
+                if count:
+                    items.append(SplitItem(scope=SPLIT_OWN, title=layer.name(), objects=count, parts=parts))
         return items
 
     def _execute(self, choices: dict, splits: dict) -> None:
@@ -504,6 +512,8 @@ class OverlapWatcher:
         layer_id = layer.id()
         targets, skipped = plan_trim(filter_objects(objects, identities), unsaved_fids(layer))
         report = trim_overlaps(layer, targets, self._tr("Clip my area"), skipped, allow_split)
+        if report.part_sources:
+            self._part_sources.setdefault(layer_id, {}).update(report.part_sources)
         for target in targets:
             if target.key in report.trimmed:
                 self._store.update(layer_id, [(target.key, target.fid)], [])
@@ -538,6 +548,8 @@ class OverlapWatcher:
                                      self._tr("Clip the areas in {0}").format(step.title), allow_split)
             if neighbour is not None and report.fids:
                 self._clipped.setdefault(neighbour.id(), {}).update(report.fids)
+            if neighbour is not None and report.part_sources:
+                self._part_sources.setdefault(neighbour.id(), {}).update(report.part_sources)
         finally:
             if neighbour is not None:
                 self._suppressed.discard(neighbour.id())

@@ -104,12 +104,14 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "Din yta behålls hel. Ytorna i {0} minskas och ska sparas före {1}.",
         "The overlap remains, and the server refuses to save.":
             "Överlappet blir kvar, och servern nekar sparningen.",
+        "{0} allows only one area per object. Areas that become several parts can be split.":
+            "{0} tillåter bara en yta per objekt. Ytor som blir flera delar kan delas upp.",
+        "Split areas that become several parts into several objects with the same data":
+            "Dela upp ytor som blir flera delar i flera objekt med samma uppgifter",
         "Your area becomes {0} parts. The layer allows only one area per object.":
             "Din yta blir {0} delar. Lagret tillåter bara en yta per objekt.",
         "{0} of your areas become several parts. The layer allows only one area per object.":
             "{0} av dina ytor blir flera delar. Lagret tillåter bara en yta per objekt.",
-        "{0}: {1} becomes several parts. The layer allows only one area per object.":
-            "{0}: {1} blir flera delar. Lagret tillåter bara en yta per objekt.",
         "Split into {0} objects with the same data": "Dela upp i {0} objekt med samma uppgifter",
         "Split into several objects with the same data": "Dela upp i flera objekt med samma uppgifter",
         "The areas in {0} are clipped but not saved. Save {0} before you save {1}.":

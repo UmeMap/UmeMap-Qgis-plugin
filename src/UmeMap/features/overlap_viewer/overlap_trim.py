@@ -17,7 +17,7 @@ from qgis.core import (
 
 from .overlap_model import (
     MIN_SLIVER_AREA, TRIM_EMPTY, TRIM_FAILED, TRIM_OK, TRIM_SPLIT, TRIM_SPLIT_INTO, Overlap, TrimTarget, decide_trim,
-    fields_to_copy, geojson_to_wkt, polygonal_geometry,
+    fields_to_copy, geojson_to_wkt, polygonal_geometry, read_feature_id,
 )
 
 
@@ -29,6 +29,7 @@ class TrimReport:
     split: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)
     divided: Dict[str, int] = field(default_factory=dict)  # key to the number of objects its parts became
+    part_sources: Dict[int, str] = field(default_factory=dict)  # new part feature id to the key of its source
 
     @property
     def all_trimmed(self) -> bool:
@@ -66,21 +67,31 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
 
     layer.beginEditCommand(command_text)
     completed = False
+    parts_lost = False
     try:
         for target, geometry, extra_parts in changes:
-            if layer.changeGeometry(target.fid, geometry):
-                report.trimmed.append(target.key)
-                if extra_parts:
-                    report.divided[target.key] = 1 + add_part_features(layer, layer.getFeature(target.fid), extra_parts)
-            else:
+            if not layer.changeGeometry(target.fid, geometry):
                 report.failed.append(target.key)
-        completed = True
+                continue
+            report.trimmed.append(target.key)
+            if extra_parts:
+                added = add_part_features(layer, layer.getFeature(target.fid), extra_parts, report.part_sources)
+                if added < len(extra_parts):
+                    parts_lost = True
+                    break
+                report.divided[target.key] = 1 + added
+        completed = not parts_lost
     finally:
         if completed and report.trimmed:
             layer.endEditCommand()
         else:
-            # Nothing changed, or an error occurred half way: revert and drop the command
+            # Nothing changed, a part could not be added, or an error occurred half way: revert and drop the command
             layer.destroyEditCommand()
+            if parts_lost:
+                report.failed.extend(target.key for target, _, _ in changes if target.key not in report.failed)
+                report.trimmed.clear()
+                report.divided.clear()
+                report.part_sources.clear()
     return report
 
 
@@ -138,17 +149,35 @@ def cut_parts(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry],
     return polygon_parts(result, area_meter) if not result.isNull() else None
 
 
-def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[QgsGeometry]) -> int:
+def generated_fields(layer: QgsVectorLayer) -> List[str]:
+    """Names of the attributes that get their value from the data source or the layer, which a copy must not set."""
+    fields = layer.fields()
+    provider = layer.dataProvider()
+    names = []
+    for index in range(fields.count()):
+        field_ = fields.at(index)
+        read_only = getattr(field_, "isReadOnly", None)
+        if (provider.defaultValueClause(index) or layer.defaultValueDefinition(index).isValid()
+                or (read_only is not None and read_only())):
+            names.append(field_.name())
+    return names
+
+
+def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[QgsGeometry],
+                      sources: Optional[Dict[int, str]] = None) -> int:
     """
     Add one new object per part, with the attributes of the source object; returns how many were added.
 
     The primary key and the attributes the data source fills in itself are left empty, so the server gives them
-    new values.
+    new values. This relies on the QGIS edit buffer saving changed geometries before added objects: the source
+    object is then already cut when its parts are inserted, so they do not overlap it for the server. If the
+    parts were inserted first, the server would refuse them.
+
+    :param sources: Receives the feature id of each new part with the primary key of the source object
     """
     fields = layer.fields()
-    provider = layer.dataProvider()
-    generated = [fields.at(index).name() for index in range(fields.count()) if provider.defaultValueClause(index)]
-    copied = set(fields_to_copy(fields.names(), generated))
+    copied = set(fields_to_copy(fields.names(), generated_fields(layer)))
+    source_key = read_feature_id({name: source[name] for name in fields.names()})
     added = 0
     for part in parts:
         feature = QgsFeature(fields)
@@ -158,6 +187,8 @@ def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[Qgs
         feature.setGeometry(part)
         if layer.addFeature(feature):
             added += 1
+            if sources is not None and source_key:
+                sources[feature.id()] = source_key
     return added
 
 
