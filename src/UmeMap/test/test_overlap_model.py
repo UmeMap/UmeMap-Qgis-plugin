@@ -447,6 +447,30 @@ class SplitTests(unittest.TestCase):
     def test_copy_keeps_the_order_and_all_fields_without_a_key(self):
         self.assertEqual(model.fields_to_copy(["b", "a", "c"]), ["b", "a", "c"])
 
+    def test_default_expression_fields_skip_the_primary_key_and_fields_without_expression(self):
+        names = ["OrgDataObjectGuid", "Namn", "AreaM2", "Skapad", "Omkrets"]
+        expressions = ["uuid()", "", "round($area,2)", "  ", "$perimeter"]
+        self.assertEqual(model.default_expression_fields(names, expressions), [2, 4])
+
+    def test_default_expression_fields_are_empty_without_expressions(self):
+        self.assertEqual(model.default_expression_fields(["a", "b"], ["", ""]), [])
+        self.assertEqual(model.default_expression_fields([], []), [])
+
+    def test_values_to_write_leaves_out_values_that_did_not_change(self):
+        self.assertEqual(model.values_to_write({2: 10.0, 4: 5.0}, {2: 10.0, 4: 6.5}), {4: 6.5})
+
+    def test_values_to_write_keeps_a_value_that_had_no_old_one(self):
+        self.assertEqual(model.values_to_write({}, {3: 1.0}), {3: 1.0})
+
+    def test_values_to_write_gives_nothing_for_a_field_whose_expression_failed(self):
+        self.assertEqual(model.values_to_write({2: 10.0}, {}), {})
+
+    def test_recalculated_values_replace_the_copied_ones_by_field_index(self):
+        self.assertEqual(model.with_recalculated(["a", 2204.59, "c"], {1: 1102.3}), ["a", 1102.3, "c"])
+
+    def test_copied_value_stays_for_a_field_that_could_not_be_recalculated(self):
+        self.assertEqual(model.with_recalculated(["a", 2204.59, "c"], {}), ["a", 2204.59, "c"])
+
     def test_neighbour_note_names_the_layer_and_needs_no_count(self):
         item = model.SplitItem(scope="umemap:fast", title="Fastigheter")
         note, check = model.split_note(item, lambda text: text)

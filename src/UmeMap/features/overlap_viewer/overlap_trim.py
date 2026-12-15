@@ -16,10 +16,12 @@ from qgis.core import (
     NULL, Qgis, QgsDistanceArea, QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer, QgsWkbTypes,
 )
 
+from .overlap_defaults import evaluate_geometry_defaults, geometry_default_fields, recalculate_changed_object
 from .overlap_model import (
     MIN_SLIVER_AREA, PART_OWN, TRIM_FAILED, TRIM_OK, TRIM_SPLIT_INTO, ObjectParts, Overlap,
     PartChoices, PartRow, TrimTarget, decide_trim, fields_to_copy, geojson_to_wkt, is_small_part, kept_parts,
     part_order, part_survives_shrink, polygonal_geometry, read_feature_id, resolve_part_choices, small_part_shrink,
+    with_recalculated,
 )
 
 
@@ -59,6 +61,7 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
     multipart = QgsWkbTypes.isMultiType(layer.wkbType())
     area_meter = area_meter_for(layer)
     changes = []
+    recalculated = geometry_default_fields(layer)
 
     for target in targets:
         result = _trimmed_geometry(layer, target, area_meter, multipart, report, (part_choices or {}).get(target.key))
@@ -77,6 +80,7 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
                 report.failed.append(target.key)
                 continue
             report.trimmed.append(target.key)
+            recalculate_changed_object(layer, target.fid, geometry, recalculated)
             if extra_parts:
                 added = add_part_features(layer, layer.getFeature(target.fid), extra_parts, report.part_sources)
                 if added < len(extra_parts):
@@ -192,7 +196,8 @@ def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[Qgs
     The primary key is left empty, so the server gives it a new value. This relies on the QGIS edit buffer
     saving changed geometries before added objects: the source object is then already cut when its parts are
     inserted, so they do not overlap it for the server. If the parts were inserted first, the server would
-    refuse them.
+    refuse them. A field whose default value expression uses the geometry gets the value for the part
+    instead of the copied one.
 
     :param sources: Receives the feature id of each new part with the primary key of the source object
     :return: How many objects were added
@@ -200,6 +205,7 @@ def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[Qgs
     fields = layer.fields()
     copied = set(fields_to_copy(fields.names()))
     source_key = read_feature_id({name: source[name] for name in fields.names()})
+    recalculated = geometry_default_fields(layer)
     added = 0
     for part in parts:
         feature = QgsFeature(fields)
@@ -207,6 +213,8 @@ def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[Qgs
             name = fields.at(index).name()
             feature.setAttribute(index, source[name] if name in copied else NULL)
         feature.setGeometry(part)
+        values = with_recalculated(feature.attributes(), evaluate_geometry_defaults(layer, feature, recalculated))
+        feature.setAttributes(values)
         if layer.addFeature(feature):
             added += 1
             if sources is not None and source_key:

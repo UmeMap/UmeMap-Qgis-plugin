@@ -19,6 +19,7 @@ from qgis.core import (
 )
 
 from ...core.wfs_utils import parse_wfs_data_source
+from .overlap_defaults import geometry_default_fields, recalculate_changed_object
 from .overlap_model import (
     MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT, TRIM_SPLIT_INTO, Overlap,
     drop_resolved_overlaps, geojson_to_wkt, neighbour_ids, overlap_identity, padded_extent, pick_pk_field,
@@ -198,12 +199,14 @@ def _apply(layer: QgsVectorLayer, changes: list, was_editable: bool, command_tex
     """Change the geometries in one edit command; the layer is left in edit mode with unsaved changes."""
     layer.beginEditCommand(command_text)
     changed = 0
+    recalculated = geometry_default_fields(layer)
     try:
         for feature, geometry, extra_parts in changes:
             if not layer.changeGeometry(feature.id(), geometry):
                 report.failed += 1
                 continue
             changed += 1
+            recalculate_changed_object(layer, feature.id(), geometry, recalculated)
             if extra_parts:
                 if add_part_features(layer, feature, extra_parts, report.part_sources) < len(extra_parts):
                     # A part is missing: revert everything in the layer rather than leave an area incomplete

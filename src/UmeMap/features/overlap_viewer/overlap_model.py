@@ -143,6 +143,28 @@ def fields_to_copy(field_names: Iterable[str]) -> List[str]:
     return [name for name in field_names if name.lower() not in skipped]
 
 
+def default_expression_fields(field_names: Sequence[str], expressions: Sequence[str]) -> List[int]:
+    """
+    Indexes of the fields that have a default value expression, but not the primary key.
+
+    :param field_names: Names of the fields
+    :param expressions: The default value expression of each field, empty if it has none
+    """
+    skipped = {name.lower() for name in FEATURE_ID_FIELDS}
+    return [index for index, (name, expression) in enumerate(zip(field_names, expressions))
+            if name.lower() not in skipped and expression and expression.strip()]
+
+
+def values_to_write(old: Mapping[int, Any], new: Mapping[int, Any]) -> Dict[int, Any]:
+    """The recalculated values that differ from the old ones, by field index."""
+    return {index: value for index, value in new.items() if index not in old or old[index] != value}
+
+
+def with_recalculated(values: Sequence[Any], recalculated: Mapping[int, Any]) -> List[Any]:
+    """The attribute values of an object, with the recalculated ones in place of those at the same field index."""
+    return [recalculated[index] if index in recalculated else value for index, value in enumerate(values)]
+
+
 def small_part_shrink(crs_is_geographic: bool) -> float:
     """
     The distance to shrink a part by to see if it is narrower than 10 cm, in the units of the CRS.
