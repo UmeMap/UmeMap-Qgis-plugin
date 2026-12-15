@@ -18,8 +18,7 @@ from qgis.PyQt.QtCore import QLocale, QSize, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QListView, QListWidget, QListWidgetItem, QPushButton, QScrollArea, QStackedWidget, QStyledItemDelegate,
-    QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from ...core.wfs_utils import build_wfs_layer_uri
@@ -32,7 +31,7 @@ from .overlap_model import (
     PartChoices, parts_signature, parts_summary, resolve_part_choices, sanitize_choices, save_notice,
     small_parts_note, small_parts_text, split_note,
 )
-from .parts_widget import PartHighlighter, PartsTable
+from .parts_widget import PartHighlighter, PartsTable, use_plain_list_view
 from .project_layers import project_wfs_layers
 
 STEP_COUNT = 3
@@ -62,10 +61,14 @@ class _Theme:
     muted: QColor
     border: str
     soft_border: str
-    tint: str
     tint_color: QColor
     hover: str
     muted_css: str
+
+    @property
+    def tint(self) -> str:
+        """The tint as a style sheet colour."""
+        return _rgba(self.tint_color)
 
 
 def _rgba(color: QColor, alpha: Optional[float] = None) -> str:
@@ -82,7 +85,7 @@ def _theme() -> _Theme:
     return _Theme(
         accent_text=QColor(ACCENT_TEXT_DARK if dark else ACCENT_TEXT_LIGHT), muted=muted,
         border="rgba(128,128,128,0.45)", soft_border="rgba(128,128,128,0.28)",
-        tint="rgba(0,160,30,0.14)", tint_color=QColor(0, 160, 30, 36), hover="rgba(0,160,30,0.10)",
+        tint_color=QColor(0, 160, 30, 36), hover="rgba(0,160,30,0.10)",
         muted_css=_rgba(muted))
 
 
@@ -623,10 +626,7 @@ class AffectedLayersDialog(QDialog):
         """A row with the layer and a choice, and a muted line below it that explains the choice."""
         combo = QComboBox()
         combo.setMinimumWidth(COMBO_MIN_WIDTH)
-        # A plain list view with the styled delegate, so the style sheet paints the rows on every platform
-        view = QListView()
-        view.setItemDelegate(QStyledItemDelegate(view))
-        combo.setView(view)
+        use_plain_list_view(combo)
         for action in allowed_actions(layer, self._edited_type_name):
             icon = material_icon(_action_icon_name(action), selected_color=QColor("#ffffff"))
             combo.addItem(icon, self._action_text(action, layer), action)
@@ -777,7 +777,7 @@ class AffectedLayersDialog(QDialog):
             small = [part.small for part in parts.parts]
             areas = [part.area for part in parts.parts]
             choices = resolve_part_choices(self._part_choices.get(parts.key), small, areas)
-            table = PartsTable(parts.parts, choices, self._tr, decimal_point, self._theme.tint_color)
+            table = PartsTable(parts.parts, choices, self._tr, self._theme.tint_color, decimal_point)
             table.changed.connect(self._update_parts_texts)
             table.highlighted.connect(self._highlighter.show)
             self._part_tables[parts.key] = table

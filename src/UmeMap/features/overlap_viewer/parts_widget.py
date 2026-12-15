@@ -35,6 +35,13 @@ HIGHLIGHT_LINE = QColor(0, 110, 30)
 HIGHLIGHT_WIDTH = 3
 
 
+def use_plain_list_view(combo: QComboBox) -> None:
+    """Give a combo box a plain list view with the styled delegate, so the style sheet paints the rows."""
+    view = QListView()
+    view.setItemDelegate(QStyledItemDelegate(view))
+    combo.setView(view)
+
+
 class _RowBackgroundDelegate(QStyledItemDelegate):
     """Paints the background of the shown row in every cell, and ignores the selection and hover look."""
 
@@ -58,19 +65,19 @@ class PartsTable(QTableWidget):
     changed = pyqtSignal()
     highlighted = pyqtSignal(object)  # the geometry of the part to show, or None
 
-    def __init__(self, parts: List[PartRow], choices: List[str], tr: Callable[[str], str],
-                 decimal_point: str = ".", row_color: Optional[QColor] = None, parent=None):
+    def __init__(self, parts: List[PartRow], choices: List[str], tr: Callable[[str], str], row_color: QColor,
+                 decimal_point: str = ".", parent=None):
         """
         :param parts: The parts, the largest first
         :param choices: The choice per part, the same order; the first one is PART_KEEP
         :param tr: Translation function
-        :param decimal_point: The decimal separator of the area
         :param row_color: The background of the row whose part is shown in the map
+        :param decimal_point: The decimal separator of the area
         :param parent: Parent widget
         """
         super().__init__(len(parts), 3, parent)
         self._parts = parts
-        self._row_color = row_color if row_color is not None else QColor(0, 160, 30, 36)
+        self._row_color = row_color
         self._shown_row: Optional[int] = None
         self._combos: List[Optional[QComboBox]] = []
         self.setObjectName("partsTable")
@@ -101,10 +108,7 @@ class PartsTable(QTableWidget):
                 self._combos.append(None)
                 continue
             combo = QComboBox()
-            # A plain list view with the styled delegate, so the style sheet paints the rows on every platform
-            view = QListView()
-            view.setItemDelegate(QStyledItemDelegate(view))
-            combo.setView(view)
+            use_plain_list_view(combo)
             combo.addItem(tr("Own object"), PART_OWN)
             combo.addItem(tr("Remove"), PART_REMOVE)
             combo.setCurrentIndex(max(0, combo.findData(choice)))
