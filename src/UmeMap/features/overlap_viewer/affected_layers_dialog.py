@@ -456,7 +456,7 @@ class AffectedLayersDialog(QDialog):
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self._list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._add_button = self._button(self._tr("Add all to map"), "add")
+        self._add_button = self._button(self._tr("Add all layers to map"), "add")
         self._add_button.clicked.connect(self._add_all_layers)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -537,20 +537,37 @@ class AffectedLayersDialog(QDialog):
                 self._add_list_row(self._layer_row(layer))
         self._add_button.setEnabled(any(layer.addable for layer in self._layers))
 
-    @staticmethod
-    def _section_heading(title: str, column_title: str = "") -> QWidget:
-        """The heading of a group of rows; the column title is at the right, above the state or button of a row."""
+    def _section_heading(self, title: str, column_title: str = "") -> QWidget:
+        """The heading of a group of rows; the column title is above the Add buttons, at their left edge."""
         heading = QWidget()
         layout = QHBoxLayout(heading)
         layout.setContentsMargins(4, 6, 4, 0)
         layout.setSpacing(SPACING)
         layout.addWidget(_caption(title), 1)
         if column_title:
-            column = _caption(column_title)
+            # The buttons sit at the right of the slot, so the title starts where they start
+            column = QWidget()
             column.setFixedWidth(STATE_SLOT_WIDTH)
-            column.setAlignment(Qt.AlignmentFlag.AlignRight)
+            column_layout = QHBoxLayout(column)
+            column_layout.setContentsMargins(max(0, STATE_SLOT_WIDTH - self._add_button_width()), 0, 0, 0)
+            column_layout.addWidget(_caption(column_title))
             layout.addWidget(column)
         return heading
+
+    def _add_row_button(self) -> QPushButton:
+        """The small button that adds one layer to the map."""
+        button = self._button(self._tr("Add"), "add")
+        button.setObjectName("small")
+        return button
+
+    def _add_button_width(self) -> int:
+        """The width of the Add button of a row, measured with the style of the dialog."""
+        button = self._add_row_button()
+        button.setParent(self)
+        button.ensurePolished()
+        width = button.sizeHint().width()
+        button.deleteLater()
+        return width
 
     def _add_list_row(self, widget: QWidget) -> None:
         item = QListWidgetItem()
@@ -582,8 +599,7 @@ class AffectedLayersDialog(QDialog):
             slot_layout.addWidget(_muted_label(self._tr("No permission"), tip))
             slot_layout.addWidget(_icon_label("lock", tip=tip, color=self._theme.muted))
         else:
-            button = self._button(self._tr("Add"), "add")
-            button.setObjectName("small")
+            button = self._add_row_button()
             button.setToolTip(self._tr("Add the layer to the map"))
             button.clicked.connect(lambda _checked=False, identity=layer.identity: self._add_one_layer(identity))
             slot_layout.addWidget(button)

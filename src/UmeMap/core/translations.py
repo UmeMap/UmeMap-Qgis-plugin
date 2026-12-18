@@ -92,7 +92,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "Your layer": "Ditt lager",
         "Other layers": "Andra lager",
         "Add": "Lägg till",
-        "Add all to map": "Lägg alla i kartan",
+        "Add all layers to map": "Lägg till alla lager i kartan",
         "Add the layer to the map": "Lägg till lagret i kartan",
         "1 other object in the same layer": "1 annat objekt i samma lager",
         "{0} other objects in the same layer": "{0} andra objekt i samma lager",
