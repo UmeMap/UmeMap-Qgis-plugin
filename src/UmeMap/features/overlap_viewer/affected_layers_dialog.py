@@ -311,6 +311,8 @@ class AffectedLayersDialog(QDialog):
         self._part_tables: Dict[str, PartsTable] = {}
         self._part_rows: Dict[str, list] = {}
         self._added_count = 0
+        self._slot_width = STATE_SLOT_WIDTH
+        self._state_offset = 0
         self._choices: Dict[str, str] = {}
         self._busy = False
         self._final = False
@@ -527,6 +529,7 @@ class AffectedLayersDialog(QDialog):
 
     def _fill_layers(self) -> None:
         self._list.clear()
+        self._measure_state_column()
         sections = self._sections()
         # The column title goes once, over the first group that has a layer other than the edited one
         titled = next((index for index, (_, layers) in enumerate(sections)
@@ -546,9 +549,9 @@ class AffectedLayersDialog(QDialog):
         layout.addWidget(_caption(title), 1)
         if column_title:
             column = QWidget()
-            column.setFixedWidth(STATE_SLOT_WIDTH)
+            column.setFixedWidth(self._slot_width)
             column_layout = QHBoxLayout(column)
-            column_layout.setContentsMargins(self._state_column_offset(), 0, 0, 0)
+            column_layout.setContentsMargins(self._state_offset, 0, 0, 0)
             column_layout.addWidget(_caption(column_title))
             layout.addWidget(column)
         return heading
@@ -559,9 +562,11 @@ class AffectedLayersDialog(QDialog):
         button.setObjectName("small")
         return button
 
-    def _state_column_offset(self) -> int:
-        """The distance from the left edge of the slot to the left edge of the state column."""
-        return max(0, STATE_SLOT_WIDTH - self._state_column_width())
+    def _measure_state_column(self) -> None:
+        """Set the slot width and the distance from its left edge to the state column; the slot grows if needed."""
+        column_width = self._state_column_width()
+        self._slot_width = max(STATE_SLOT_WIDTH, column_width)
+        self._state_offset = self._slot_width - column_width
 
     def _state_column_width(self) -> int:
         """The width of the state column: the Add button, or a state text with its icon if that is wider."""
@@ -604,9 +609,9 @@ class AffectedLayersDialog(QDialog):
         layout.addWidget(_layer_name(layer, self._tr, self._own(layer)), 1)
         # The slot has the same width in every row and its content starts at the same left edge as the heading
         slot = QWidget()
-        slot.setFixedWidth(STATE_SLOT_WIDTH)
+        slot.setFixedWidth(self._slot_width)
         slot_layout = QHBoxLayout(slot)
-        slot_layout.setContentsMargins(self._state_column_offset(), 0, 0, 0)
+        slot_layout.setContentsMargins(self._state_offset, 0, 0, 0)
         slot_layout.setSpacing(SPACING)
         if layer.in_map:
             tip = self._tr("The layer is already in the map")
