@@ -527,8 +527,12 @@ class AffectedLayersDialog(QDialog):
 
     def _fill_layers(self) -> None:
         self._list.clear()
-        for index, (title, layers) in enumerate(self._sections()):
-            self._add_list_row(self._section_heading(title, self._tr("In the map") if index == 0 else ""))
+        sections = self._sections()
+        # The column title goes once, over the first group that has a layer other than the edited one
+        titled = next((index for index, (_, layers) in enumerate(sections)
+                       if any(not self._own(layer) for layer in layers)), 0)
+        for index, (title, layers) in enumerate(sections):
+            self._add_list_row(self._section_heading(title, self._tr("In the map") if index == titled else ""))
             for layer in layers:
                 self._add_list_row(self._layer_row(layer))
         self._add_button.setEnabled(any(layer.addable for layer in self._layers))
