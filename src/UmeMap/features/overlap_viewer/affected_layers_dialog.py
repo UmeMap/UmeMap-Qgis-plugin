@@ -18,7 +18,7 @@ from qgis.PyQt.QtCore import QLocale, QSize, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QFont, QPalette
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from ...core.wfs_utils import build_wfs_layer_uri
@@ -29,7 +29,7 @@ from .overlap_model import (
     ACTION_CLIP_MINE, ACTION_CLIP_THEIRS, PART_REMOVE, SPLIT_OWN, AffectedLayer, Overlap, SplitItem, action_description,
     action_explanation, affected_layers, allowed_actions, is_edited_layer, object_count_text, own_layer_count_text,
     PartChoices, parts_signature, parts_summary, resolve_part_choices, sanitize_choices, save_notice,
-    small_parts_note, small_parts_text, split_note,
+    save_order_text, small_parts_note, small_parts_text, split_note,
 )
 from .parts_widget import PartHighlighter, PartsTable, use_plain_list_view
 from .project_layers import project_wfs_layers
@@ -64,6 +64,8 @@ class _Theme:
     tint_color: QColor
     hover: str
     muted_css: str
+    caution_bg: str
+    caution_border: str
 
     @property
     def tint(self) -> str:
@@ -86,7 +88,7 @@ def _theme() -> _Theme:
         accent_text=QColor(ACCENT_TEXT_DARK if dark else ACCENT_TEXT_LIGHT), muted=muted,
         border="rgba(128,128,128,0.45)", soft_border="rgba(128,128,128,0.28)",
         tint_color=QColor(0, 160, 30, 36), hover="rgba(0,160,30,0.10)",
-        muted_css=_rgba(muted))
+        muted_css=_rgba(muted), caution_bg="rgba(245,158,11,0.22)", caution_border="rgba(245,158,11,0.85)")
 
 
 def _stylesheet(theme: _Theme) -> str:
@@ -123,6 +125,8 @@ def _stylesheet(theme: _Theme) -> str:
 {d} QFrame#card {{ background: palette(base); border: 1px solid {theme.soft_border}; border-radius: 8px; }}
 {d} QFrame#info {{ background: {theme.tint}; border: 1px solid rgba(0,160,30,0.35); border-radius: 8px; }}
 {d} QFrame#warning {{ background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.55);
+    border-radius: 8px; }}
+{d} QFrame#caution {{ background: {theme.caution_bg}; border: 2px solid {theme.caution_border};
     border-radius: 8px; }}
 {d} QFrame#iconChip {{ background: {theme.tint}; border: 0; border-radius: 6px; }}
 {d} QLabel#name {{ font-weight: 700; background: transparent; }}
@@ -336,12 +340,12 @@ class AffectedLayersDialog(QDialog):
         self._next_button.clicked.connect(lambda: self._navigate(1))
         self._perform_button = self._button(tr("Perform"), "check", primary=True)
         self._perform_button.clicked.connect(self._perform)
-        close_button = self._button(tr("Close"))
-        close_button.clicked.connect(self.close)
+        cancel_button = self._button(tr("Cancel"))
+        cancel_button.clicked.connect(self.close)
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        for button in (self._back_button, self._next_button, self._perform_button, close_button):
+        for button in (self._back_button, self._next_button, self._perform_button, cancel_button):
             buttons.addWidget(button)
 
         layout = QVBoxLayout(self)
@@ -409,7 +413,7 @@ class AffectedLayersDialog(QDialog):
         return not self._warning.isHidden()
 
     def finish(self) -> None:
-        """Nothing overlaps any more: show only the warning and Close, so the warning is not lost."""
+        """Nothing overlaps any more: show only the warning and Cancel, so the warning is not lost."""
         self._set_final(True)
 
     def _set_final(self, final: bool) -> None:
@@ -452,7 +456,7 @@ class AffectedLayersDialog(QDialog):
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self._list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._add_button = self._button(self._tr("Add all"), "add")
+        self._add_button = self._button(self._tr("Add all to map"), "add")
         self._add_button.clicked.connect(self._add_all_layers)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -523,13 +527,26 @@ class AffectedLayersDialog(QDialog):
 
     def _fill_layers(self) -> None:
         self._list.clear()
-        for title, layers in self._sections():
-            heading = _caption(title)
-            heading.setContentsMargins(4, 6, 4, 0)
-            self._add_list_row(heading)
+        for index, (title, layers) in enumerate(self._sections()):
+            self._add_list_row(self._section_heading(title, self._tr("In the map") if index == 0 else ""))
             for layer in layers:
                 self._add_list_row(self._layer_row(layer))
         self._add_button.setEnabled(any(layer.addable for layer in self._layers))
+
+    @staticmethod
+    def _section_heading(title: str, column_title: str = "") -> QWidget:
+        """The heading of a group of rows; the column title is at the right, above the state or button of a row."""
+        heading = QWidget()
+        layout = QHBoxLayout(heading)
+        layout.setContentsMargins(4, 6, 4, 0)
+        layout.setSpacing(SPACING)
+        layout.addWidget(_caption(title), 1)
+        if column_title:
+            column = _caption(column_title)
+            column.setFixedWidth(STATE_SLOT_WIDTH)
+            column.setAlignment(Qt.AlignmentFlag.AlignRight)
+            layout.addWidget(column)
+        return heading
 
     def _add_list_row(self, widget: QWidget) -> None:
         item = QListWidgetItem()
@@ -707,6 +724,31 @@ class AffectedLayersDialog(QDialog):
         layout.addLayout(column, 1)
         return box
 
+    def _caution_box(self, html: str) -> QFrame:
+        """An amber box with a warning icon and a text with markup; it stands out from the green info boxes."""
+        box = QFrame()
+        box.setObjectName("caution")
+        layout = QHBoxLayout(box)
+        layout.setContentsMargins(MARGIN, 10, MARGIN, 10)
+        layout.setSpacing(MARGIN)
+        layout.addWidget(_icon_label("warning", color=QColor(WARNING)), 0, Qt.AlignmentFlag.AlignTop)
+        text = _wrapped_label(html, rich=True)
+        text.setStyleSheet("background: transparent; border: 0;")
+        layout.addWidget(text, 1)
+        return box
+
+    def show_clipped_layers(self, neighbour_titles: List[str], edited_title: str) -> None:
+        """Tell that the neighbour layers are clipped but not saved, and in which order to save the layers."""
+        text = save_order_text(neighbour_titles, edited_title, self._tr, done=True,
+                               emphasis=lambda name: f"<b>{escape(name)}</b>")
+        if not text:
+            return
+        parent = self if self.isVisible() else self.parent()
+        box = QMessageBox(QMessageBox.Icon.Information, self._tr("Overlapping layers"), text,
+                          QMessageBox.StandardButton.Ok, parent)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.exec()
+
     def _build_warning(self) -> QFrame:
         """The box for what could not be done; it is not part of a step, so it stays when the step changes."""
         self._warning = QFrame()
@@ -763,7 +805,7 @@ class AffectedLayersDialog(QDialog):
         notice = save_notice(self._layers, choices, self._tr, self._edited_title(),
                              self._edited_type_name, emphasis=lambda name: f"<b>{escape(name)}</b>")
         if notice:
-            self._summary_layout.addWidget(self._info_box(notice))
+            self._summary_layout.addWidget(self._caution_box(notice))
 
     def _parts_box(self, item: SplitItem) -> QFrame:
         """An info box with a table of the parts the edited areas are cut into, and a choice per part."""

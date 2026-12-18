@@ -623,10 +623,10 @@ class ExplanationTests(unittest.TestCase):
                          "Your area is kept whole. The areas in Fastigheter are reduced and must be saved before "
                          "Bostad.")
 
-    def test_nothing_says_the_server_refuses(self):
+    def test_nothing_says_the_system_refuses(self):
         layer = _layer("Fastigheter", "UmeMap:Fast")
         self.assertEqual(self._text(layer, model.ACTION_NOTHING),
-                         "The overlap remains, and the server refuses to save.")
+                         "The overlap remains, and the system will refuse to save.")
 
     def test_edited_layer_is_found_by_normalised_type_name(self):
         self.assertTrue(model.is_edited_layer(_layer("Bostad", "umemap:bostad"), self.EDITED))
@@ -667,20 +667,38 @@ class SummaryTests(unittest.TestCase):
         text = model.action_description(_layer("Park", "UmeMap:Park"), model.ACTION_CLIP_MINE, lambda t: "SV " + t)
         self.assertTrue(text.startswith("SV "))
 
-    def test_note_names_the_clipped_layers_and_the_edited_layer(self):
+    def test_note_names_the_clipped_layers_and_lists_the_save_order(self):
         park, torg, dolt = _layer("Park", "UmeMap:Park"), _layer("Torg", "UmeMap:Torg"), _layer("Dolt", "UmeMap:Dolt")
         choices = {park.identity: model.ACTION_CLIP_THEIRS, torg.identity: model.ACTION_CLIP_THEIRS,
                    dolt.identity: model.ACTION_NOTHING}
         note = model.save_notice([park, torg, dolt], choices, lambda text: text, "Bostad", "UmeMap:Bostad")
-        self.assertEqual(note, "The areas in Park, Torg are clipped but not saved. Save Park, Torg before you "
-                               "save Bostad.")
+        self.assertEqual(note, 'The areas in Park, Torg will be clipped but not saved.<br>Save in this order:'
+                               '<ol style="margin: 2px 0 0 0;"><li>Park</li><li>Torg</li><li>Bostad</li></ol>')
 
     def test_names_in_the_note_can_be_marked_up(self):
         park = _layer("Park", "UmeMap:Park")
         note = model.save_notice([park], {park.identity: model.ACTION_CLIP_THEIRS}, lambda text: text, "Bostad",
                                  "UmeMap:Bostad", emphasis=lambda name: f"<b>{name}</b>")
-        self.assertEqual(note, "The areas in <b>Park</b> are clipped but not saved. Save <b>Park</b> before you "
-                               "save <b>Bostad</b>.")
+        self.assertEqual(note, 'The areas in <b>Park</b> will be clipped but not saved.<br>Save in this order:'
+                               '<ol style="margin: 2px 0 0 0;"><li><b>Park</b></li><li><b>Bostad</b></li></ol>')
+
+    def test_the_text_after_clipping_is_in_the_past_tense(self):
+        note = model.save_order_text(["Park"], "Bostad", lambda text: text, done=True)
+        self.assertTrue(note.startswith("The areas in Park are clipped but not saved.<br>"))
+
+    def test_save_order_has_the_neighbours_first_and_the_edited_layer_last(self):
+        self.assertEqual(model.save_order(["Park", "Torg"], "Bostad"), ["Park", "Torg", "Bostad"])
+
+    def test_save_order_lists_the_edited_layer_once(self):
+        self.assertEqual(model.save_order(["Park", "Bostad", "Park"], "Bostad"), ["Park", "Bostad"])
+
+    def test_no_note_when_the_only_clipped_layer_is_the_edited_layer(self):
+        self.assertEqual(model.save_order_text(["Bostad"], "Bostad", lambda text: text), "")
+
+    def test_clipped_neighbour_titles_follow_the_order_of_the_layers(self):
+        park, torg = _layer("Park", "UmeMap:Park"), _layer("Torg", "UmeMap:Torg")
+        choices = {park.identity: model.ACTION_CLIP_THEIRS, torg.identity: model.ACTION_CLIP_THEIRS}
+        self.assertEqual(model.clipped_neighbour_titles([torg, park], choices, "UmeMap:Bostad"), ["Torg", "Park"])
 
     def test_no_note_when_only_my_area_is_clipped(self):
         self.assertEqual(model.save_notice([_layer("Park", "UmeMap:Park")], {}, lambda text: text, "Bostad",

@@ -92,7 +92,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "Your layer": "Ditt lager",
         "Other layers": "Andra lager",
         "Add": "Lägg till",
-        "Add all": "Lägg till alla",
+        "Add all to map": "Lägg alla i kartan",
         "Add the layer to the map": "Lägg till lagret i kartan",
         "1 other object in the same layer": "1 annat objekt i samma lager",
         "{0} other objects in the same layer": "{0} andra objekt i samma lager",
@@ -102,8 +102,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "Din yta minskas så att den slutar vid de andra ytorna i {0}.",
         "Your area is kept whole. The areas in {0} are reduced and must be saved before {1}.":
             "Din yta behålls hel. Ytorna i {0} minskas och ska sparas före {1}.",
-        "The overlap remains, and the server refuses to save.":
-            "Överlappet blir kvar, och servern nekar sparningen.",
+        "The overlap remains, and the system will refuse to save.":
+            "Överlappet blir kvar, och systemet kommer neka vid sparande.",
         "Part {0} (stays in the object)": "Del {0} (behålls i objektet)",
         "Part {0}": "Del {0}",
         "Own object": "Eget objekt",
@@ -128,8 +128,9 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "{0} tillåter bara en yta per objekt. Ytor som blir flera delar kan delas upp.",
         "Split areas that become several parts into several objects with the same data":
             "Dela upp ytor som blir flera delar i flera objekt med samma uppgifter",
-        "The areas in {0} are clipped but not saved. Save {0} before you save {1}.":
-            "Ytorna i {0} är klippta men inte sparade. Spara {0} före {1}.",
+        "The areas in {0} will be clipped but not saved.": "Ytorna i {0} blir klippta men inte sparade.",
+        "The areas in {0} are clipped but not saved.": "Ytorna i {0} är klippta men inte sparade.",
+        "Save in this order:": "Spara i den här ordningen:",
 
         # Overlap results
         "Your area: entirely within the overlap, not changed: {0}":
@@ -165,7 +166,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "Du har inte behörighet att läsa lagret, så det kan inte läggas till i kartan.",
         "Add to map": "Lägg till i kartan",
         "No permission": "Ingen behörighet",
-        "Close": "Stäng",
+        "Cancel": "Avbryt",
     },
 }
 

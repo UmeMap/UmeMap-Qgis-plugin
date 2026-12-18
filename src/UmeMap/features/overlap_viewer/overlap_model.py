@@ -858,7 +858,7 @@ def action_explanation(layer: AffectedLayer, action: str, tr: Callable[[str], st
     if action == ACTION_CLIP_THEIRS:
         return tr("Your area is kept whole. The areas in {0} are reduced and must be saved before {1}.").format(
             layer.title, edited_title)
-    return tr("The overlap remains, and the server refuses to save.")
+    return tr("The overlap remains, and the system will refuse to save.")
 
 
 def action_description(layer: AffectedLayer, action: str, tr: Callable[[str], str]) -> str:
@@ -873,22 +873,57 @@ def action_description(layer: AffectedLayer, action: str, tr: Callable[[str], st
     return tr("Nothing is done.")
 
 
+def clipped_neighbour_titles(layers: Iterable[AffectedLayer], choices: Mapping[str, str],
+                             edited_type_name: str = "") -> List[str]:
+    """The titles of the neighbour layers that are to be clipped, in the order the layers are shown."""
+    layers = list(layers)
+    valid = sanitize_choices(layers, choices, edited_type_name)
+    return [layer.title for layer in layers if valid[layer.identity] == ACTION_CLIP_THEIRS]
+
+
+def save_order(neighbour_titles: Iterable[str], edited_title: str) -> List[str]:
+    """The order to save in: the neighbour layers first, each once, and the edited layer last, once."""
+    order: List[str] = []
+    for title in neighbour_titles:
+        if title != edited_title and title not in order:
+            order.append(title)
+    if edited_title:
+        order.append(edited_title)
+    return order
+
+
+def save_order_text(neighbour_titles: Iterable[str], edited_title: str, tr: Callable[[str], str],
+                    done: bool = False, emphasis: Callable[[str], str] = lambda name: name) -> str:
+    """
+    The note that clipped neighbour layers are not saved, with the order to save in as a numbered list.
+
+    :param neighbour_titles: Titles of the clipped neighbour layers
+    :param edited_title: Title of the edited layer
+    :param done: True if the layers have been clipped, False if they will be
+    :param emphasis: Marks up a layer name in the text, e.g. to make it bold; the list is then HTML
+    :return: The text, empty if no neighbour layer is clipped
+    """
+    titles = [title for title in neighbour_titles if title != edited_title]
+    if not titles:
+        return ""
+    text = tr("The areas in {0} are clipped but not saved." if done
+              else "The areas in {0} will be clipped but not saved.")
+    names = ", ".join(emphasis(title) for title in dict.fromkeys(titles))
+    items = "".join(f"<li>{emphasis(title)}</li>" for title in save_order(titles, edited_title))
+    return f"{text.format(names)}<br>{tr('Save in this order:')}<ol style=\"margin: 2px 0 0 0;\">{items}</ol>"
+
+
 def save_notice(layers: Iterable[AffectedLayer], choices: Mapping[str, str], tr: Callable[[str], str],
                 edited_title: str, edited_type_name: str = "",
                 emphasis: Callable[[str], str] = lambda name: name) -> str:
     """
-    The note that clipped neighbour layers are not saved and must be saved before the edited layer.
+    The note that clipped neighbour layers are not saved, with the order to save the layers in.
 
     :param emphasis: Marks up a layer name in the text, e.g. to make it bold
     :return: The text, empty if no neighbour layer is clipped
     """
-    layers = list(layers)
-    valid = sanitize_choices(layers, choices, edited_type_name)
-    clipped = [emphasis(layer.title) for layer in layers if valid[layer.identity] == ACTION_CLIP_THEIRS]
-    if not clipped:
-        return ""
-    return tr("The areas in {0} are clipped but not saved. Save {0} before you save {1}.").format(
-        ", ".join(clipped), emphasis(edited_title))
+    titles = clipped_neighbour_titles(layers, choices, edited_type_name)
+    return save_order_text(titles, edited_title, tr, emphasis=emphasis)
 
 
 def same_service(url_a: Optional[str], url_b: Optional[str]) -> bool:
