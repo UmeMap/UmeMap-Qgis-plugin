@@ -24,6 +24,9 @@ from .overlap_model import (
     with_recalculated,
 )
 
+# Longest sharp corner, as a multiple of the buffer distance, before a buffer cuts it off
+MITRE_LIMIT = 10.0
+
 
 @dataclass
 class TrimReport:
@@ -186,7 +189,32 @@ def cut_parts(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry],
     if geometry is None or cut is None or cut.isNull():
         return None
     result = geometry.difference(cut)
-    return polygon_parts(result, area_meter) if not result.isNull() else None
+    if result.isNull():
+        return None
+    return polygon_parts(without_thin_arms(result, area_meter), area_meter)
+
+
+def without_thin_arms(geometry: QgsGeometry, area_meter: QgsDistanceArea) -> QgsGeometry:
+    """
+    The geometry without the strips narrower than 10 cm, also those that hold two parts together.
+
+    A cut leaves hairlines where the cut edge and the object edge are the same line but differ by a fraction of a
+    millimetre (the server rounds its coordinates). An opening, shrinking and then growing with sharp (mitre)
+    corners, removes the hairlines and leaves the other edges and corners where they were. The geometry is
+    returned as it is if nothing is left after the opening, so that the rules for small parts decide.
+    """
+    distance = small_part_shrink(area_meter.sourceCrs().isGeographic())
+    if geometry.isNull() or geometry.isEmpty() or not geometry.isGeosValid():
+        return geometry
+    opened = _mitre_buffer(_mitre_buffer(geometry, -distance), distance)
+    if opened.isNull() or opened.isEmpty() or not opened.isGeosValid():
+        return geometry
+    return opened
+
+
+def _mitre_buffer(geometry: QgsGeometry, distance: float) -> QgsGeometry:
+    """The geometry grown (or shrunk, if the distance is negative) with flat ends and sharp corners."""
+    return geometry.buffer(distance, 4, Qgis.EndCapStyle.Flat, Qgis.JoinStyle.Miter, MITRE_LIMIT)
 
 
 def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[QgsGeometry],
