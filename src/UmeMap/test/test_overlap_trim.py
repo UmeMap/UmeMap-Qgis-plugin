@@ -16,7 +16,7 @@ except ImportError:  # pragma: no cover - QGIS is not installed
 if QgsApplication is not None:
     from UmeMap.features.overlap_viewer import overlap_model as model
     from UmeMap.features.overlap_viewer.overlap_clip_neighbours import clip_neighbours
-    from UmeMap.features.overlap_viewer.overlap_trim import preview_parts, trim_overlaps
+    from UmeMap.features.overlap_viewer.overlap_trim import area_meter_for, cut_geometry, preview_parts, trim_overlaps
 
 _APP = None
 WHOLE = "POLYGON((0 0, 100 0, 100 10, 0 10, 0 0))"
@@ -31,14 +31,14 @@ def setUpModule():
         _APP.initQgis()
 
 
-def make_layer(name: str) -> "QgsVectorLayer":
-    """A saved polygon layer with one object that spans 0-100 m, the way QGIS sees a UmeMap layer (Polygon)."""
-    layer = QgsVectorLayer("Polygon?crs=EPSG:3006&field=OrgDataObjectGuid:string&field=Namn:string"
+def make_layer(name: str, geometry_type: str = "Polygon", wkt: str = WHOLE) -> "QgsVectorLayer":
+    """A saved layer with one object that spans 0-100 m; Polygon is how QGIS sees a UmeMap layer."""
+    layer = QgsVectorLayer(f"{geometry_type}?crs=EPSG:3006&field=OrgDataObjectGuid:string&field=Namn:string"
                            "&field=Area:double", name, "memory")
     layer.setDefaultValueDefinition(2, QgsDefaultValue("round($area,2)"))
     feature = QgsFeature(layer.fields())
     feature.setAttributes(["guid-1", "Parken", 1000.0])
-    feature.setGeometry(QgsGeometry.fromWkt(WHOLE))
+    feature.setGeometry(QgsGeometry.fromWkt(wkt))
     layer.dataProvider().addFeatures([feature])
     return layer
 
@@ -132,6 +132,91 @@ class OwnAreaTests(unittest.TestCase):
 
 
 @unittest.skipIf(QgsApplication is None, "QGIS is not installed")
+class MultipartLayerTests(unittest.TestCase):
+    def setUp(self):
+        self.layer = make_layer("multi", "MultiPolygon")
+        self.assertTrue(QgsWkbTypes.isMultiType(self.layer.wkbType()))
+
+    def tearDown(self):
+        if self.layer.isEditable():
+            self.layer.rollBack()
+
+    def _assert_all_multipart(self, expected_count: int):
+        self.assertEqual(self.layer.featureCount(), expected_count)
+        for feature in self.layer.getFeatures():
+            self.assertEqual(feature.geometry().wkbType(), QgsWkbTypes.MultiPolygon)
+
+    def test_parts_that_become_objects_in_a_neighbour_layer_are_saved_as_multipart(self):
+        overlaps = [overlap("mine")]
+        overlaps[0].overlapping_feature_id = "guid-1"
+        report = clip_neighbours(self.layer, "Grannen", overlaps, lambda key: QgsGeometry.fromWkt(CUT),
+                                 self.layer.crs(), "clip", True)
+        self.assertEqual(report.divided, 1)
+        self._assert_all_multipart(2)
+        self.assertTrue(self.layer.commitChanges())
+        self._assert_all_multipart(2)
+
+    def test_parts_that_become_objects_in_the_edited_layer_are_saved_as_multipart(self):
+        self.layer.startEditing()
+        fid = next(self.layer.getFeatures()).id()
+        target = model.TrimTarget("guid-1", fid, [overlap()])
+        areas = [part.area for part in preview_parts(self.layer, [target])[0].parts]
+        choices = {"guid-1": model.PartChoices([model.PART_KEEP, model.PART_OWN], model.parts_signature(areas))}
+        report = trim_overlaps(self.layer, [target], "cut", part_choices=choices)
+        self.assertEqual(report.divided, {"guid-1": 2})
+        self._assert_all_multipart(2)
+
+
+@unittest.skipIf(QgsApplication is None, "QGIS is not installed")
+class SmallPartTests(unittest.TestCase):
+    ISLAND = "MULTIPOLYGON(((0 0, 100 0, 100 10, 0 10, 0 0)), ((200 200, 200.5 200, 200.5 200.5, 200 200.5, 200 200)))"
+    LOW = "POLYGON((0 0, 100 0, 100 1.5, 0 1.5, 0 0))"
+    CUT_LEAVING_BIT = "POLYGON((40 -5, 99.5 -5, 99.5 15, 40 15, 40 -5))"  # leaves a bit of 0.5 m x 1.5 m: 0.75 m2
+
+    @staticmethod
+    def _parts(wkt: str, cut: str, can_hold_parts: bool = True):
+        layer = make_layer("x", "Polygon", wkt)
+        outcome, result = cut_geometry(QgsGeometry.fromWkt(wkt), QgsGeometry.fromWkt(cut), area_meter_for(layer),
+                                       can_hold_parts, False)
+        return outcome, result
+
+    def test_a_small_island_far_from_the_cut_stays(self):
+        outcome, result = self._parts(self.ISLAND, CUT)
+        self.assertEqual(outcome, model.TRIM_OK)
+        self.assertEqual(part_count(result), 3)
+
+    def test_a_small_island_far_from_the_cut_stays_in_the_edited_area(self):
+        layer = make_layer("own", "Polygon", self.ISLAND)
+        layer.startEditing()
+        fid = next(layer.getFeatures()).id()
+        layer.changeGeometry(fid, QgsGeometry.fromWkt(self.ISLAND))
+        target = model.TrimTarget("guid-1", fid, [overlap()])
+        rows = preview_parts(layer, [target])[0].parts
+        self.assertEqual([row.small for row in rows], [False, False, False])
+        trim_overlaps(layer, [target], "cut")
+        self.assertEqual(part_count(layer.getFeature(fid).geometry()), 3)
+        layer.rollBack()
+
+    def test_a_small_part_that_the_cut_made_is_removed(self):
+        outcome, result = self._parts(self.LOW, self.CUT_LEAVING_BIT)
+        self.assertEqual(outcome, model.TRIM_OK)
+        self.assertEqual(part_count(result), 1)
+        self.assertAlmostEqual(result.area(), 40 * 1.5, places=3)  # only the left part is left
+
+    def test_a_small_part_that_the_cut_made_is_marked_small_in_the_edited_area(self):
+        layer = make_layer("own", "Polygon", self.LOW)
+        layer.startEditing()
+        fid = next(layer.getFeatures()).id()
+        layer.changeGeometry(fid, QgsGeometry.fromWkt(self.LOW))
+        target = model.TrimTarget("guid-1", fid, [model.Overlap(
+            "guid-1", "x", "X", "x", "n", 1.0, {"type": "Polygon", "coordinates": [[[40, -5], [99.5, -5], [99.5, 15],
+                                                                                    [40, 15], [40, -5]]]})])
+        rows = preview_parts(layer, [target])[0].parts
+        self.assertEqual([row.small for row in rows], [False, True])
+        layer.rollBack()
+
+
+@unittest.skipIf(QgsApplication is None, "QGIS is not installed")
 class NeighbourTests(unittest.TestCase):
     def setUp(self):
         self.layer = make_layer("neighbour")
@@ -161,6 +246,22 @@ class NeighbourTests(unittest.TestCase):
         report = self._clip(True)
         self.assertEqual(report.divided, 1)
         self.assertEqual(self.layer.featureCount(), 2)
+
+    def test_an_object_that_is_not_saved_becomes_objects_of_its_own(self):
+        layer = QgsVectorLayer("Polygon?crs=EPSG:3006&field=OrgDataObjectGuid:string&field=Namn:string"
+                               "&field=Area:double", "unsaved", "memory")
+        layer.startEditing()
+        feature = QgsFeature(layer.fields())
+        feature.setAttributes(["guid-1", "Parken", 1000.0])
+        feature.setGeometry(QgsGeometry.fromWkt(WHOLE))
+        self.assertTrue(layer.addFeature(feature))
+        report = clip_neighbours(layer, "Grannen", self.overlaps, lambda key: QgsGeometry.fromWkt(CUT), self.crs,
+                                 "clip", False)
+        self.assertEqual(report.divided, 1)
+        self.assertEqual(layer.featureCount(), 2)
+        for part in layer.getFeatures():
+            self.assertEqual(part_count(part.geometry()), 1)
+        layer.rollBack()
 
     def test_the_multipart_object_can_be_saved_in_the_layer(self):
         self._clip(False)

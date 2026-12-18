@@ -47,7 +47,6 @@ METERS_PER_DEGREE = 111320.0
 # What trimming the overlap off an area gives
 TRIM_OK = "ok"
 TRIM_EMPTY = "empty"
-TRIM_SPLIT = "split"
 TRIM_SPLIT_INTO = "split_into"
 TRIM_FAILED = "failed"
 
@@ -137,16 +136,13 @@ def decide_trim(part_count: int, can_hold_parts: bool, allow_split: bool = False
     :param part_count: Number of polygon parts left, after tiny slivers were thrown away
     :param can_hold_parts: True if the object can hold several parts, see object_can_have_parts
     :param allow_split: True if the user wants the parts as separate objects
-    :return: TRIM_EMPTY (nothing left, leave the object as it is), TRIM_SPLIT (several parts in an
-        object that can't hold them, leave the object as it is), TRIM_SPLIT_INTO (several parts that
-        become one object each) or TRIM_OK
+    :return: TRIM_EMPTY (nothing left, leave the object as it is), TRIM_SPLIT_INTO (several parts that
+        become one object each, because the user wants that or the object can't hold them) or TRIM_OK
     """
     if part_count <= 0:
         return TRIM_EMPTY
-    if part_count > 1 and allow_split:
+    if part_count > 1 and (allow_split or not can_hold_parts):
         return TRIM_SPLIT_INTO
-    if part_count > 1 and not can_hold_parts:
-        return TRIM_SPLIT
     return TRIM_OK
 
 
@@ -290,8 +286,8 @@ def small_parts_note(tr: Callable[[str], str]) -> str:
 
 def unsaved_area_note(tr: Callable[[str], str]) -> str:
     """The note under an area that is not saved yet: it can't get several parts, so each part is an object."""
-    return tr("Your area is not saved yet, so it can't get several parts. The parts become separate objects "
-              "with the same data.")
+    return tr("Your area is not saved yet, so it can't become one object with several parts. The parts become "
+              "separate objects with the same data.")
 
 
 def format_area(area: float, tr: Callable[[str], str], decimal_point: str = ".") -> str:

@@ -21,11 +21,11 @@ from qgis.core import (
 from ...core.wfs_utils import parse_wfs_data_source
 from .overlap_defaults import geometry_default_fields, recalculate_changed_object
 from .overlap_model import (
-    MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT, TRIM_SPLIT_INTO, Overlap,
+    MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT_INTO, Overlap,
     drop_resolved_overlaps, geojson_to_wkt, neighbour_ids, object_can_have_parts, overlap_identity, padded_extent,
     pick_pk_field, polygonal_geometry, read_feature_id, shrink_distance, still_overlaps,
 )
-from .overlap_trim import add_part_features, area_meter_for, cut_geometry, valid_geometry
+from .overlap_trim import add_part_features, area_meter_for, cut_geometry, geometry_for_layer, valid_geometry
 from .project_layers import find_wfs_layer
 from .snapshot import is_saved_object
 
@@ -38,7 +38,6 @@ class NeighbourReport:
     title: str
     clipped: int = 0
     empty: int = 0
-    split: int = 0
     divided: int = 0  # objects whose parts became separate objects
     part_sources: Dict[int, str] = field(default_factory=dict)  # new part feature id to the key of its source
     failed: int = 0
@@ -117,17 +116,15 @@ def _changes(layer: QgsVectorLayer, pk_field: str, by_id: Dict[str, List[str]], 
             continue
 
         can_hold_parts = object_can_have_parts(multipart, is_saved_object(layer, feature.id()))
-        outcome, new_geometry = cut_geometry(geometry, cut, meter, can_hold_parts, allow_split, multipart)
+        outcome, new_geometry = cut_geometry(geometry, cut, meter, can_hold_parts, multipart, allow_split)
         if outcome == TRIM_OK:
             changes.append((feature, new_geometry, []))
             report.fids[pk] = feature.id()
         elif outcome == TRIM_SPLIT_INTO:
-            changes.append((feature, new_geometry[0], new_geometry[1:]))
+            changes.append((feature, geometry_for_layer(layer, new_geometry[0]), new_geometry[1:]))
             report.fids[pk] = feature.id()
         elif outcome == TRIM_EMPTY:
             report.empty += 1
-        elif outcome == TRIM_SPLIT:
-            report.split += 1
         else:
             report.failed += 1
     return changes

@@ -121,10 +121,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "{0} are removed": "{0} tas bort",
         "Your area becomes {0} parts: {1}.": "Din yta blir {0} delar: {1}.",
         "Your area becomes {0} parts in the same object.": "Din yta blir {0} delar i samma objekt.",
-        "Your area is not saved yet, so it can't get several parts. The parts become separate objects with the same "
-        "data.":
-            "Din yta är inte sparad ännu och kan därför inte få flera delar. Delarna blir egna objekt med samma "
-            "uppgifter.",
+        "Your area is not saved yet, so it can't become one object with several parts. The parts become separate "
+        "objects with the same data.":
+            "Din yta är inte sparad ännu och kan därför inte bli ett objekt med flera delar. Delarna blir egna "
+            "objekt med samma uppgifter.",
         "1 small part (under 1 m² or narrower than 10 cm) is removed.":
             "1 liten del (under 1 m² eller smalare än 10 cm) tas bort.",
         "{0} small parts (under 1 m² or narrower than 10 cm) are removed.":
@@ -145,8 +145,6 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "Your area: could not be changed: {0}": "Din yta: kunde inte ändras: {0}",
         "{0}: entirely within your area, not changed: {1}":
             "{0}: ligger helt inom din yta, ändrades inte: {1}",
-        "{0}: some objects would become several parts, but they are not saved yet, so they were not changed.":
-            "{0}: några objekt skulle bli flera delar, men de är inte sparade ännu, så de ändrades inte.",
         "{0}: could not be changed: {1}": "{0}: kunde inte ändras: {1}",
         "{0}: objects not found: {1}": "{0}: objekt hittades inte: {1}",
         "{0}: objects that no longer overlap your area, not changed: {1}":

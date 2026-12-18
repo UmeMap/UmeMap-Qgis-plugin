@@ -261,8 +261,8 @@ class TrimDecisionTests(unittest.TestCase):
         self.assertEqual(model.decide_trim(1, False), model.TRIM_OK)
         self.assertEqual(model.decide_trim(1, True), model.TRIM_OK)
 
-    def test_several_parts_need_a_multipart_layer(self):
-        self.assertEqual(model.decide_trim(2, False), model.TRIM_SPLIT)
+    def test_several_parts_in_an_object_that_can_not_hold_them_become_objects(self):
+        self.assertEqual(model.decide_trim(2, False), model.TRIM_SPLIT_INTO)
         self.assertEqual(model.decide_trim(2, True), model.TRIM_OK)
         self.assertEqual(model.decide_trim(5, True), model.TRIM_OK)
 
@@ -623,8 +623,8 @@ class SmallPartTests(unittest.TestCase):
 
     def test_unsaved_area_note_goes_through_the_translation_function(self):
         self.assertEqual(model.unsaved_area_note(lambda text: "[" + text + "]"),
-                         "[Your area is not saved yet, so it can't get several parts. The parts become separate "
-                         "objects with the same data.]")
+                         "[Your area is not saved yet, so it can't become one object with several parts. The "
+                         "parts become separate objects with the same data.]")
 
     def test_small_parts_text(self):
         tr = lambda text: text  # noqa: E731

@@ -832,6 +832,8 @@ class AffectedLayersDialog(QDialog):
         self._summary_line = _wrapped_label()
         self._small_line = _wrapped_label("", "muted")
         below: List[QWidget] = [self._small_line]
+        if not all(parts.same_object for parts in item.objects):
+            below.append(_wrapped_label(unsaved_area_note(self._tr), "muted"))
         decimal_point = QLocale().decimalPoint()
         for number, parts in enumerate(item.objects, start=1):
             if len(item.objects) > 1:
@@ -839,8 +841,6 @@ class AffectedLayersDialog(QDialog):
             small = [part.small for part in parts.parts]
             areas = [part.area for part in parts.parts]
             choices = resolve_part_choices(self._part_choices.get(parts.key), small, areas, parts.same_object)
-            if not parts.same_object:
-                below.append(_wrapped_label(unsaved_area_note(self._tr), "muted"))
             table = PartsTable(parts.parts, choices, self._tr, self._theme.tint_color, decimal_point,
                                parts.same_object)
             table.changed.connect(self._update_parts_texts)

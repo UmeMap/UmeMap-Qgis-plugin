@@ -561,9 +561,6 @@ class OverlapWatcher:
         lines: List[str] = []
         if report.empty:
             lines.append(self._tr("{0}: entirely within your area, not changed: {1}").format(title, report.empty))
-        if report.split:
-            lines.append(self._tr("{0}: some objects would become several parts, but they are not saved yet, so "
-                                  "they were not changed.").format(title))
         if report.failed:
             lines.append(self._tr("{0}: could not be changed: {1}").format(title, report.failed))
         if report.not_found:
