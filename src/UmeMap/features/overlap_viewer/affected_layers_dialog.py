@@ -538,18 +538,17 @@ class AffectedLayersDialog(QDialog):
         self._add_button.setEnabled(any(layer.addable for layer in self._layers))
 
     def _section_heading(self, title: str, column_title: str = "") -> QWidget:
-        """The heading of a group of rows; the column title is above the Add buttons, at their left edge."""
+        """The heading of a group of rows; the column title is above the state column, at its left edge."""
         heading = QWidget()
         layout = QHBoxLayout(heading)
         layout.setContentsMargins(4, 6, 4, 0)
         layout.setSpacing(SPACING)
         layout.addWidget(_caption(title), 1)
         if column_title:
-            # The buttons sit at the right of the slot, so the title starts where they start
             column = QWidget()
             column.setFixedWidth(STATE_SLOT_WIDTH)
             column_layout = QHBoxLayout(column)
-            column_layout.setContentsMargins(max(0, STATE_SLOT_WIDTH - self._add_button_width()), 0, 0, 0)
+            column_layout.setContentsMargins(self._state_column_offset(), 0, 0, 0)
             column_layout.addWidget(_caption(column_title))
             layout.addWidget(column)
         return heading
@@ -559,6 +558,26 @@ class AffectedLayersDialog(QDialog):
         button = self._button(self._tr("Add"), "add")
         button.setObjectName("small")
         return button
+
+    def _state_column_offset(self) -> int:
+        """The distance from the left edge of the slot to the left edge of the state column."""
+        return max(0, STATE_SLOT_WIDTH - self._state_column_width())
+
+    def _state_column_width(self) -> int:
+        """The width of the state column: the Add button, or a state text with its icon if that is wider."""
+        width = self._add_button_width()
+        texts = []
+        if any(layer.in_map for layer in self._layers):
+            texts.append(self._tr("In the map"))
+        if any(not layer.in_map and not layer.addable for layer in self._layers):
+            texts.append(self._tr("No permission"))
+        for text in texts:
+            label = _muted_label(text)
+            label.setParent(self)
+            label.ensurePolished()
+            width = max(width, label.sizeHint().width() + SPACING + ICON_SIZE)
+            label.deleteLater()
+        return width
 
     def _add_button_width(self) -> int:
         """The width of the Add button of a row, measured with the style of the dialog."""
@@ -583,13 +602,12 @@ class AffectedLayersDialog(QDialog):
         layout.setSpacing(SPACING)
         layout.addWidget(_icon_label("layers"))
         layout.addWidget(_layer_name(layer, self._tr, self._own(layer)), 1)
-        # The slot has the same width in every row, so the states line up
+        # The slot has the same width in every row and its content starts at the same left edge as the heading
         slot = QWidget()
         slot.setFixedWidth(STATE_SLOT_WIDTH)
         slot_layout = QHBoxLayout(slot)
-        slot_layout.setContentsMargins(0, 0, 0, 0)
+        slot_layout.setContentsMargins(self._state_column_offset(), 0, 0, 0)
         slot_layout.setSpacing(SPACING)
-        slot_layout.addStretch(1)
         if layer.in_map:
             tip = self._tr("The layer is already in the map")
             slot_layout.addWidget(_muted_label(self._tr("In the map"), tip))
@@ -603,6 +621,7 @@ class AffectedLayersDialog(QDialog):
             button.setToolTip(self._tr("Add the layer to the map"))
             button.clicked.connect(lambda _checked=False, identity=layer.identity: self._add_one_layer(identity))
             slot_layout.addWidget(button)
+        slot_layout.addStretch(1)
         layout.addWidget(slot)
         return row
 
