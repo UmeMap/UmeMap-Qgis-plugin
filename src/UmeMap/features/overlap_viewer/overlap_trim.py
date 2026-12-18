@@ -18,14 +18,21 @@ from qgis.core import (
 
 from .overlap_defaults import evaluate_geometry_defaults, geometry_default_fields, recalculate_changed_object
 from .overlap_model import (
-    MIN_SLIVER_AREA, PART_OWN, TRIM_FAILED, TRIM_OK, TRIM_SPLIT_INTO, ObjectParts, Overlap,
+    MIN_SLIVER_AREA, PART_OWN, SMALL_PART_HALF_WIDTH, TRIM_FAILED, TRIM_OK, TRIM_SPLIT_INTO, ObjectParts, Overlap,
     PartChoices, PartRow, TrimTarget, decide_trim, fields_to_copy, geojson_to_wkt, is_small_part, kept_parts,
     part_order, part_survives_shrink, polygonal_geometry, read_feature_id, resolve_part_choices, small_part_shrink,
     with_recalculated,
 )
 
-# Longest sharp corner, as a multiple of the buffer distance, before a buffer cuts it off
-MITRE_LIMIT = 10.0
+# Longest sharp corner, as a multiple of the buffer distance, before a buffer cuts it off; so high that no corner is cut
+MITRE_LIMIT = 1000.0
+
+# Distances (m) used when narrow strips are taken off: noise between the opening and the object, how close to the
+# cut a strip must be, the smallest strip area (m2), and the distance within which two nodes count as one
+NOISE_DISTANCE = 1e-8
+NEAR_CUT_DISTANCE = 0.02
+MIN_STRIP_AREA = 1e-7
+DUPLICATE_NODE_DISTANCE = 5e-6
 
 
 @dataclass
@@ -191,30 +198,74 @@ def cut_parts(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry],
     result = geometry.difference(cut)
     if result.isNull():
         return None
-    return polygon_parts(without_thin_arms(result, area_meter), area_meter)
+    return polygon_parts(without_thin_arms(result, cut, area_meter), area_meter)
 
 
-def without_thin_arms(geometry: QgsGeometry, area_meter: QgsDistanceArea) -> QgsGeometry:
+def without_thin_arms(geometry: QgsGeometry, cut: QgsGeometry, area_meter: QgsDistanceArea) -> QgsGeometry:
     """
-    The geometry without the strips narrower than 10 cm, also those that hold two parts together.
+    The geometry without the narrow strips next to the cut, also those that hold two parts together.
 
     A cut leaves hairlines where the cut edge and the object edge are the same line but differ by a fraction of a
-    millimetre (the server rounds its coordinates). An opening, shrinking and then growing with sharp (mitre)
-    corners, removes the hairlines and leaves the other edges and corners where they were. The geometry is
-    returned as it is if nothing is left after the opening, so that the rules for small parts decide.
+    millimetre (the server rounds its coordinates). An opening, shrinking and then growing by the small-part
+    distance, finds the strips narrower than twice that distance. Only the strips that touch the cut are taken off,
+    so narrow parts of the object far from the cut stay as they are. The geometry is returned as it is if nothing
+    is left after the opening, so that the rules for small parts decide. The work is done close to the origin, where
+    the coordinates are precise enough to tell a hairline from rounding noise; the shift is by whole units, so the
+    corners that are not touched keep their exact coordinates.
+
+    :param geometry: The geometry after the cut
+    :param cut: The geometry that was taken off
+    :param area_meter: Gives the units of the CRS
+    :return: The geometry, without the narrow strips next to the cut
     """
-    distance = small_part_shrink(area_meter.sourceCrs().isGeographic())
     if geometry.isNull() or geometry.isEmpty() or not geometry.isGeosValid():
         return geometry
+    centre = geometry.boundingBox().center()
+    shift_x, shift_y = -float(round(centre.x())), -float(round(centre.y()))
+    local, local_cut = QgsGeometry(geometry), QgsGeometry(cut)
+    local.translate(shift_x, shift_y)
+    local_cut.translate(shift_x, shift_y)
+    result = _without_thin_arms_near_origin(local, local_cut, small_part_shrink(area_meter.sourceCrs().isGeographic()))
+    if result is None:
+        return geometry
+    result.translate(-shift_x, -shift_y)
+    return result
+
+
+def _without_thin_arms_near_origin(geometry: QgsGeometry, cut: QgsGeometry, distance: float) -> Optional[QgsGeometry]:
+    """The geometry without the narrow strips that touch the cut; None if it is to be left as it is."""
+    scale = distance / SMALL_PART_HALF_WIDTH
     opened = _mitre_buffer(_mitre_buffer(geometry, -distance), distance)
     if opened.isNull() or opened.isEmpty() or not opened.isGeosValid():
-        return geometry
-    return opened
+        return None
+    opened = opened.intersection(geometry)
+    if opened.isNull() or opened.isEmpty():
+        return None
+
+    # The noise margin keeps hairlines from hanging together with narrow parts far away
+    noise = NOISE_DISTANCE * scale
+    removed = geometry.difference(opened.buffer(noise, 4))
+    if removed.isNull() or removed.isEmpty():
+        return None
+    near = cut.buffer(NEAR_CUT_DISTANCE * scale, 4)
+    strips = [strip for strip in removed.asGeometryCollection()
+              if strip.area() > MIN_STRIP_AREA * scale * scale and strip.intersects(near)]
+    if not strips:
+        return None
+    result = geometry.difference(QgsGeometry.unaryUnion(strips).buffer(10 * noise, 4))
+    if result.isNull():
+        return None
+    # The cut leaves clusters of nodes within a micrometre of each other at the ends of the strips
+    result.removeDuplicateNodes(DUPLICATE_NODE_DISTANCE * scale)
+    return result
 
 
 def _mitre_buffer(geometry: QgsGeometry, distance: float) -> QgsGeometry:
     """The geometry grown (or shrunk, if the distance is negative) with flat ends and sharp corners."""
-    return geometry.buffer(distance, 4, Qgis.EndCapStyle.Flat, Qgis.JoinStyle.Miter, MITRE_LIMIT)
+    end_cap, join = getattr(Qgis, "EndCapStyle", None), getattr(Qgis, "JoinStyle", None)
+    if end_cap is not None and hasattr(end_cap, "Flat") and join is not None and hasattr(join, "Miter"):
+        return geometry.buffer(distance, 4, end_cap.Flat, join.Miter, MITRE_LIMIT)
+    return geometry.buffer(distance, 4, QgsGeometry.CapFlat, QgsGeometry.JoinStyleMiter, MITRE_LIMIT)
 
 
 def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[QgsGeometry],
