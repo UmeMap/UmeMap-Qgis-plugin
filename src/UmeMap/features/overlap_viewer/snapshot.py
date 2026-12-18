@@ -58,6 +58,13 @@ def unsaved_fids(layer: QgsVectorLayer) -> Set[int]:
     return set(buffer.addedFeatures()) | set(buffer.changedGeometries())
 
 
+def is_saved_object(layer: QgsVectorLayer, fid: int) -> bool:
+    """True if the object exists in the data source, i.e. it has a stored id and was not added in the edit buffer."""
+    buffer = layer.editBuffer()
+    added = buffer.addedFeatures() if buffer is not None else {}
+    return fid >= 0 and fid not in added
+
+
 def _feature_id(layer: QgsVectorLayer, fid: int) -> Optional[str]:
     feature: QgsFeature = layer.getFeature(fid)
     if not feature.isValid():

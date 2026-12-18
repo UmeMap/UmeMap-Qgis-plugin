@@ -28,8 +28,10 @@ MIN_SLIVER_AREA = 0.01
 SMALL_PART_AREA = 1.0
 SMALL_PART_HALF_WIDTH = 0.05
 
-# What happens to a part of an area that was cut in several: it stays in the object, it becomes an object, or it goes
+# What happens to a part of an area that was cut in several: it stays in the object (the first part always does),
+# it joins the first part as another part of the same object, it becomes an object, or it goes
 PART_KEEP = "keep"
+PART_SAME = "same"
 PART_OWN = "own"
 PART_REMOVE = "remove"
 
@@ -115,21 +117,36 @@ class TrimTarget:
     overlaps: List[Overlap]
 
 
-def decide_trim(part_count: int, layer_is_multipart: bool, allow_split: bool = False) -> str:
+def object_can_have_parts(layer_is_multipart: bool, is_saved: bool) -> bool:
+    """
+    True if an object can hold several parts.
+
+    A layer that QGIS reports as single-part still takes several parts for an object that is saved already: the
+    changed geometry is written as it is. A new object is checked against the type of the layer when it is saved.
+
+    :param layer_is_multipart: True if the layer holds multipart geometries according to its geometry type
+    :param is_saved: True if the object exists in the data source, i.e. it is not added in the edit buffer
+    """
+    return layer_is_multipart or is_saved
+
+
+def decide_trim(part_count: int, can_hold_parts: bool, allow_split: bool = False) -> str:
     """
     Decide what to do with the polygon parts left when the overlap has been taken off an area.
 
     :param part_count: Number of polygon parts left, after tiny slivers were thrown away
-    :param layer_is_multipart: True if the layer holds multipart geometries
-    :param allow_split: True if the user wants the parts of a single-part layer as separate objects
-    :return: TRIM_EMPTY (nothing left, leave the object as it is), TRIM_SPLIT (several parts in a
-        single-part layer, leave the object as it is), TRIM_SPLIT_INTO (several parts that become
-        one object each) or TRIM_OK
+    :param can_hold_parts: True if the object can hold several parts, see object_can_have_parts
+    :param allow_split: True if the user wants the parts as separate objects
+    :return: TRIM_EMPTY (nothing left, leave the object as it is), TRIM_SPLIT (several parts in an
+        object that can't hold them, leave the object as it is), TRIM_SPLIT_INTO (several parts that
+        become one object each) or TRIM_OK
     """
     if part_count <= 0:
         return TRIM_EMPTY
-    if part_count > 1 and not layer_is_multipart:
-        return TRIM_SPLIT_INTO if allow_split else TRIM_SPLIT
+    if part_count > 1 and allow_split:
+        return TRIM_SPLIT_INTO
+    if part_count > 1 and not can_hold_parts:
+        return TRIM_SPLIT
     return TRIM_OK
 
 
@@ -195,12 +212,13 @@ def kept_parts(small: Sequence[bool]) -> List[int]:
     return kept or ([0] if small else [])
 
 
-def default_part_choices(small: Sequence[bool]) -> List[str]:
+def default_part_choices(small: Sequence[bool], same_object: bool = False) -> List[str]:
     """
     The choice per part, with the largest part first: it stays in the object, small parts go, the others
-    become objects of their own.
+    stay in the same object if it can hold them, otherwise they become objects of their own.
     """
-    return [PART_KEEP if index == 0 else PART_REMOVE if is_small else PART_OWN
+    other = PART_SAME if same_object else PART_OWN
+    return [PART_KEEP if index == 0 else PART_REMOVE if is_small else other
             for index, is_small in enumerate(small)]
 
 
@@ -216,33 +234,39 @@ def parts_signature(areas: Sequence[float]) -> Tuple[int, ...]:
     return tuple(round(area * 10) for area in areas)
 
 
-def resolve_part_choices(given: Optional[PartChoices], small: Sequence[bool], areas: Sequence[float]) -> List[str]:
+def resolve_part_choices(given: Optional[PartChoices], small: Sequence[bool], areas: Sequence[float],
+                         same_object: bool = False) -> List[str]:
     """
     The choices the user made if they are for these parts, otherwise the default choices.
 
     The first part always stays. Choices made for other parts, with other areas, are not used: they would
-    hit another part.
+    hit another part. PART_SAME is only a valid choice if same_object is true.
     """
-    defaults = default_part_choices(small)
+    defaults = default_part_choices(small, same_object)
+    allowed = (PART_SAME, PART_OWN, PART_REMOVE) if same_object else (PART_OWN, PART_REMOVE)
     valid = (given is not None and len(given.choices) == len(defaults)
              and given.signature == parts_signature(areas)
-             and all(choice in (PART_OWN, PART_REMOVE) for choice in given.choices[1:]))
+             and all(choice in allowed for choice in given.choices[1:]))
     if not valid:
         return defaults
     return [PART_KEEP] + list(given.choices[1:])
 
 
 def count_part_choices(choices: Iterable[str]) -> Tuple[int, int, int]:
-    """(parts that stay, parts that become objects, parts that are removed)."""
+    """(parts that stay in their object, parts that become objects, parts that are removed)."""
     choices = list(choices)
-    return choices.count(PART_KEEP), choices.count(PART_OWN), choices.count(PART_REMOVE)
+    return choices.count(PART_KEEP) + choices.count(PART_SAME), choices.count(PART_OWN), choices.count(PART_REMOVE)
 
 
 def parts_summary(choices: Sequence[str], tr: Callable[[str], str]) -> str:
     """The line above the table of parts, e.g. "Your area becomes 3 parts: 1 is kept, 2 are removed."."""
     keep, own, remove = count_part_choices(choices)
+    if not own and not remove and PART_SAME in choices:
+        return tr("Your area becomes {0} parts in the same object.").format(len(choices))
     pieces = []
-    if keep:
+    if PART_SAME in choices:
+        pieces.append(tr("{0} stay in the same object").format(keep))
+    elif keep:
         pieces.append(tr("1 is kept") if keep == 1 else tr("{0} are kept").format(keep))
     if own:
         pieces.append(tr("1 becomes a separate object") if own == 1
@@ -262,6 +286,12 @@ def small_parts_text(count: int, tr: Callable[[str], str]) -> str:
 def small_parts_note(tr: Callable[[str], str]) -> str:
     """The note under the choice for a neighbour layer: its small parts are removed."""
     return tr("Small parts (under 1 m\u00b2 or narrower than 10 cm) are removed.")
+
+
+def unsaved_area_note(tr: Callable[[str], str]) -> str:
+    """The note under an area that is not saved yet: it can't get several parts, so each part is an object."""
+    return tr("Your area is not saved yet, so it can't get several parts. The parts become separate objects "
+              "with the same data.")
 
 
 def format_area(area: float, tr: Callable[[str], str], decimal_point: str = ".") -> str:
@@ -297,11 +327,12 @@ class ObjectParts:
     """The parts of one edited object, the largest first."""
     key: str
     parts: List[PartRow]
+    same_object: bool = False  # True if the object can hold all the parts, see object_can_have_parts
 
 
 @dataclass
 class SplitItem:
-    """The edited area or a neighbour layer where clipping can leave several parts in a layer for single parts."""
+    """The edited area or a neighbour layer where clipping can leave an object in several parts."""
     scope: str  # SPLIT_OWN for the edited area, otherwise the identity of the neighbour layer
     title: str  # name of the layer
     objects: List[ObjectParts] = field(default_factory=list)  # the edited objects that become several parts
@@ -309,8 +340,8 @@ class SplitItem:
 
 def split_note(item: SplitItem, tr: Callable[[str], str]) -> Tuple[str, str]:
     """The note and the text of the checkbox that offer to split the areas of a neighbour layer."""
-    return (tr("{0} allows only one area per object. Areas that become several parts can be split.").format(
-        item.title), tr("Split areas that become several parts into several objects with the same data"))
+    return (tr("Areas in {0} that become several parts become one object with several parts.").format(item.title),
+            tr("Split areas that become several parts into several objects with the same data"))
 
 
 def apply_part_sources(entries: Iterable[SnapshotEntry], sources: Mapping[int, str]) -> List[SnapshotEntry]:

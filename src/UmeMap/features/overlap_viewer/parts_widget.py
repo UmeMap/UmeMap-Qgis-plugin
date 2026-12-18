@@ -3,7 +3,8 @@
 Parts Widget - A small table of the parts an area is cut into, and a highlight of a part in the map.
 
 Each row is one part with its area and what to do with it. The largest part stays in the object; the
-others become objects of their own or are removed. Pointing at a row or selecting it shows the part in the map.
+others stay in it too (if it can hold several parts), become objects of their own or are removed.
+Pointing at a row or selecting it shows the part in the map.
 """
 
 from typing import Callable, List, Optional
@@ -19,7 +20,7 @@ from qgis.PyQt.QtWidgets import (
     QTableWidgetItem,
 )
 
-from .overlap_model import PART_KEEP, PART_OWN, PART_REMOVE, PartRow, format_area, part_label
+from .overlap_model import PART_KEEP, PART_OWN, PART_REMOVE, PART_SAME, PartRow, format_area, part_label
 
 def _polygon_type():
     """The polygon geometry type; Qgis.GeometryType only exists from QGIS 3.30."""
@@ -66,13 +67,14 @@ class PartsTable(QTableWidget):
     highlighted = pyqtSignal(object)  # the geometry of the part to show, or None
 
     def __init__(self, parts: List[PartRow], choices: List[str], tr: Callable[[str], str], row_color: QColor,
-                 decimal_point: str = ".", parent=None):
+                 decimal_point: str = ".", same_object: bool = False, parent=None):
         """
         :param parts: The parts, the largest first
         :param choices: The choice per part, the same order; the first one is PART_KEEP
         :param tr: Translation function
         :param row_color: The background of the row whose part is shown in the map
         :param decimal_point: The decimal separator of the area
+        :param same_object: True if a part can stay in the same object as the first part
         :param parent: Parent widget
         """
         super().__init__(len(parts), 3, parent)
@@ -109,6 +111,8 @@ class PartsTable(QTableWidget):
                 continue
             combo = QComboBox()
             use_plain_list_view(combo)
+            if same_object:
+                combo.addItem(tr("Same object"), PART_SAME)
             combo.addItem(tr("Own object"), PART_OWN)
             combo.addItem(tr("Remove"), PART_REMOVE)
             combo.setCurrentIndex(max(0, combo.findData(choice)))

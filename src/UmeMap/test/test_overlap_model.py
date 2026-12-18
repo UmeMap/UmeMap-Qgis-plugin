@@ -434,7 +434,19 @@ class SplitTests(unittest.TestCase):
     def test_allow_split_changes_nothing_else(self):
         self.assertEqual(model.decide_trim(0, False, allow_split=True), model.TRIM_EMPTY)
         self.assertEqual(model.decide_trim(1, False, allow_split=True), model.TRIM_OK)
-        self.assertEqual(model.decide_trim(2, True, allow_split=True), model.TRIM_OK)
+        self.assertEqual(model.decide_trim(1, True, allow_split=True), model.TRIM_OK)
+
+    def test_several_parts_become_objects_when_allowed_also_if_the_object_can_hold_them(self):
+        self.assertEqual(model.decide_trim(2, True, allow_split=True), model.TRIM_SPLIT_INTO)
+
+    def test_several_parts_stay_in_one_object_that_can_hold_them(self):
+        self.assertEqual(model.decide_trim(2, True), model.TRIM_OK)
+
+    def test_an_object_can_have_parts_if_the_layer_is_multipart_or_the_object_is_saved(self):
+        self.assertTrue(model.object_can_have_parts(True, False))
+        self.assertTrue(model.object_can_have_parts(True, True))
+        self.assertTrue(model.object_can_have_parts(False, True))
+        self.assertFalse(model.object_can_have_parts(False, False))
 
     def test_copy_leaves_out_the_primary_key_in_any_case(self):
         names = ["OrgDataObjectGuid", "gml_id", "Namn", "WKTID", "Kommentar"]
@@ -471,8 +483,7 @@ class SplitTests(unittest.TestCase):
     def test_neighbour_note_names_the_layer_and_needs_no_count(self):
         item = model.SplitItem(scope="umemap:fast", title="Fastigheter")
         note, check = model.split_note(item, lambda text: text)
-        self.assertEqual(note, "Fastigheter allows only one area per object. Areas that become several parts can "
-                               "be split.")
+        self.assertEqual(note, "Areas in Fastigheter that become several parts become one object with several parts.")
         self.assertEqual(check, "Split areas that become several parts into several objects with the same data")
 
 
@@ -525,6 +536,18 @@ class SmallPartTests(unittest.TestCase):
     def test_default_choices_keep_the_largest_remove_small_and_split_the_rest(self):
         self.assertEqual(model.default_part_choices([False, False, True]),
                          [model.PART_KEEP, model.PART_OWN, model.PART_REMOVE])
+
+    def test_default_choices_keep_all_parts_in_the_same_object_if_it_can_hold_them(self):
+        self.assertEqual(model.default_part_choices([False, False, True], same_object=True),
+                         [model.PART_KEEP, model.PART_SAME, model.PART_REMOVE])
+
+    def test_same_object_is_only_a_valid_choice_for_an_object_that_can_hold_the_parts(self):
+        areas = [50.0, 20.0]
+        given = self._made_for([model.PART_KEEP, model.PART_SAME], areas)
+        self.assertEqual(model.resolve_part_choices(given, [False, False], areas, same_object=True),
+                         [model.PART_KEEP, model.PART_SAME])
+        self.assertEqual(model.resolve_part_choices(given, [False, False], areas),
+                         [model.PART_KEEP, model.PART_OWN])
 
     def test_the_largest_part_stays_even_if_it_is_small(self):
         self.assertEqual(model.default_part_choices([True, True]), [model.PART_KEEP, model.PART_REMOVE])
@@ -580,6 +603,28 @@ class SmallPartTests(unittest.TestCase):
                          "Your area becomes 4 parts: 1 is kept, 1 becomes a separate object, 2 are removed.")
         self.assertEqual(model.parts_summary([keep, own, own], tr),
                          "Your area becomes 3 parts: 1 is kept, 2 become separate objects.")
+
+    def test_parts_that_stay_in_the_same_object_count_as_kept(self):
+        keep, same = model.PART_KEEP, model.PART_SAME
+        self.assertEqual(model.count_part_choices([keep, same, model.PART_OWN, model.PART_REMOVE]), (2, 1, 1))
+
+    def test_summary_says_same_object_if_every_part_stays(self):
+        keep, same = model.PART_KEEP, model.PART_SAME
+        tr = lambda text: text  # noqa: E731
+        self.assertEqual(model.parts_summary([keep, same], tr), "Your area becomes 2 parts in the same object.")
+
+    def test_summary_names_the_parts_that_stay_in_the_same_object_if_others_go_elsewhere(self):
+        keep, same = model.PART_KEEP, model.PART_SAME
+        tr = lambda text: text  # noqa: E731
+        self.assertEqual(model.parts_summary([keep, same, model.PART_REMOVE], tr),
+                         "Your area becomes 3 parts: 2 stay in the same object, 1 is removed.")
+        self.assertEqual(model.parts_summary([keep, same, model.PART_OWN], tr),
+                         "Your area becomes 3 parts: 2 stay in the same object, 1 becomes a separate object.")
+
+    def test_unsaved_area_note_goes_through_the_translation_function(self):
+        self.assertEqual(model.unsaved_area_note(lambda text: "[" + text + "]"),
+                         "[Your area is not saved yet, so it can't get several parts. The parts become separate "
+                         "objects with the same data.]")
 
     def test_small_parts_text(self):
         tr = lambda text: text  # noqa: E731

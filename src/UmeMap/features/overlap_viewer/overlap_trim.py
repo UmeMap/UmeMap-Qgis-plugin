@@ -5,8 +5,10 @@ Overlap Trim - Cuts the overlap areas off the areas the user has drawn or change
 The new geometry of an object is its current geometry in the edit buffer minus the union of its
 overlap areas from the server. All objects are changed in one edit command, so one undo reverts
 the whole trim. Objects in other layers are never changed. If the layer holds single parts and the
-result has several, the user chooses per part: it becomes an object with copied attributes, or it is
-removed. Small parts are removed unless the user chooses otherwise.
+result has several parts, an object that is saved already keeps them all as one object unless the user chooses
+otherwise. For every part but the first the user chooses: it stays in the same object (if the object can hold
+several parts), it becomes an object with copied attributes, or it is removed. Small parts are removed unless
+the user chooses otherwise.
 """
 
 from dataclasses import dataclass, field
@@ -19,10 +21,11 @@ from qgis.core import (
 from .overlap_defaults import evaluate_geometry_defaults, geometry_default_fields, recalculate_changed_object
 from .overlap_model import (
     MIN_SLIVER_AREA, PART_OWN, SMALL_PART_HALF_WIDTH, TRIM_FAILED, TRIM_OK, TRIM_SPLIT_INTO, ObjectParts, Overlap,
-    PartChoices, PartRow, TrimTarget, decide_trim, fields_to_copy, geojson_to_wkt, is_small_part, kept_parts,
-    part_order, part_survives_shrink, polygonal_geometry, read_feature_id, resolve_part_choices, small_part_shrink,
-    with_recalculated,
+    PART_SAME, PartChoices, PartRow, TrimTarget, decide_trim, fields_to_copy, geojson_to_wkt, is_small_part,
+    kept_parts, object_can_have_parts, part_order, part_survives_shrink, polygonal_geometry, read_feature_id,
+    resolve_part_choices, small_part_shrink, with_recalculated,
 )
+from .snapshot import is_saved_object
 
 # Longest sharp corner, as a multiple of the buffer distance, before a buffer cuts it off; so high that no corner is cut
 MITRE_LIMIT = 1000.0
@@ -56,8 +59,8 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
     """
     Cut the overlaps off the objects, in one edit command.
 
-    An object is left as it is if nothing would be left of it. If it would be cut in several parts in a
-    single-part layer, the largest part stays in it and the others become objects or are removed.
+    An object is left as it is if nothing would be left of it. If it would be cut in several parts, the
+    largest part stays in it and the others stay with it, become objects or are removed, as chosen.
 
     :param layer: The edited layer
     :param targets: Objects with their overlaps
@@ -73,7 +76,9 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
     changes = []
 
     for target in targets:
-        result = _trimmed_geometry(layer, target, area_meter, multipart, report, (part_choices or {}).get(target.key))
+        same_object = object_can_have_parts(multipart, is_saved_object(layer, target.fid))
+        result = _trimmed_geometry(layer, target, area_meter, multipart, same_object, report,
+                                   (part_choices or {}).get(target.key))
         if result is not None:
             changes.append((target,) + result)
 
@@ -114,7 +119,7 @@ def trim_overlaps(layer: QgsVectorLayer, targets: List[TrimTarget], command_text
 
 
 def _trimmed_geometry(layer: QgsVectorLayer, target: TrimTarget, area_meter: QgsDistanceArea, multipart: bool,
-                      report: TrimReport, choices: Optional[PartChoices]
+                      same_object: bool, report: TrimReport, choices: Optional[PartChoices]
                       ) -> Optional[Tuple[QgsGeometry, List[QgsGeometry]]]:
     """The new geometry of an object and the extra parts that become new objects; None if it is left as it is."""
     feature = layer.getFeature(target.fid)
@@ -126,15 +131,16 @@ def _trimmed_geometry(layer: QgsVectorLayer, target: TrimTarget, area_meter: Qgs
     if not parts:
         report.empty.append(target.key)
         return None
-    if multipart:
-        return QgsGeometry.collectGeometry(parts), []
     if len(parts) == 1:
-        return parts[0], []
+        return (QgsGeometry.collectGeometry(parts) if multipart else parts[0]), []
 
     ranked = rank_parts(parts, area_meter)
-    resolved = resolve_part_choices(choices, [part.small for part in ranked], [part.area for part in ranked])
+    resolved = resolve_part_choices(choices, [part.small for part in ranked], [part.area for part in ranked],
+                                    same_object)
+    stay = [ranked[0].geometry] + [part.geometry for part, choice in zip(ranked[1:], resolved[1:])
+                                   if choice == PART_SAME]
     extra = [part.geometry for part, choice in zip(ranked[1:], resolved[1:]) if choice == PART_OWN]
-    return ranked[0].geometry, extra
+    return (QgsGeometry.collectGeometry(stay) if multipart or len(stay) > 1 else stay[0]), extra
 
 
 @dataclass
@@ -158,18 +164,19 @@ def rank_parts(parts: List[QgsGeometry], area_meter: QgsDistanceArea) -> List[Ra
 
 
 def cut_geometry(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry], area_meter: QgsDistanceArea,
-                 multipart: bool, allow_split: bool = False):
+                 can_hold_parts: bool, allow_split: bool = False, multipart: bool = False):
     """
     Take one geometry off another, throw away tiny slivers and small parts, and decide if the result may be saved.
 
     A null geometry from any step means the operation failed; an empty valid geometry means nothing is left.
-    Small parts are removed in a single-part layer, as long as one part is left.
+    Small parts are removed if several parts are left, as long as one part is left.
 
     :param geometry: The geometry to cut
     :param cut: The geometry to take off
     :param area_meter: Measures the areas of the parts
-    :param multipart: True if the layer holds multipart geometries
-    :param allow_split: True if several parts in a single-part layer may become separate objects
+    :param can_hold_parts: True if the object can hold several parts, see object_can_have_parts
+    :param allow_split: True if several parts may become separate objects
+    :param multipart: True if the layer holds multipart geometries, so one part is saved as a multipart too
     :return: (TRIM_OK, new geometry), (TRIM_SPLIT_INTO, list of the parts, the largest first),
         or (TRIM_EMPTY / TRIM_SPLIT / TRIM_FAILED, None)
     """
@@ -177,16 +184,16 @@ def cut_geometry(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry], ar
     if parts is None:
         return TRIM_FAILED, None
 
-    if not multipart and len(parts) > 1:
+    if len(parts) > 1:
         ranked = rank_parts(parts, area_meter)
         parts = [ranked[index].geometry for index in kept_parts([part.small for part in ranked])]
 
-    outcome = decide_trim(len(parts), multipart, allow_split)
+    outcome = decide_trim(len(parts), can_hold_parts, allow_split)
     if outcome == TRIM_SPLIT_INTO:
         return outcome, parts
     if outcome != TRIM_OK:
         return outcome, None
-    return TRIM_OK, QgsGeometry.collectGeometry(parts) if multipart else parts[0]
+    return TRIM_OK, QgsGeometry.collectGeometry(parts) if multipart or len(parts) > 1 else parts[0]
 
 
 def cut_parts(geometry: Optional[QgsGeometry], cut: Optional[QgsGeometry],
@@ -305,9 +312,8 @@ def add_part_features(layer: QgsVectorLayer, source: QgsFeature, parts: List[Qgs
 
 
 def preview_parts(layer: QgsVectorLayer, targets: List[TrimTarget]) -> List[ObjectParts]:
-    """For a single-part layer: the objects that become several parts when trimmed, with their parts."""
-    if QgsWkbTypes.isMultiType(layer.wkbType()):
-        return []
+    """The objects that become several parts when trimmed, with their parts."""
+    multipart = QgsWkbTypes.isMultiType(layer.wkbType())
     area_meter = area_meter_for(layer)
     result = []
     for target in targets:
@@ -316,7 +322,8 @@ def preview_parts(layer: QgsVectorLayer, targets: List[TrimTarget]) -> List[Obje
                           area_meter)
         if parts is not None and len(parts) > 1:
             rows = [PartRow(part.area, part.small, part.geometry) for part in rank_parts(parts, area_meter)]
-            result.append(ObjectParts(key=target.key, parts=rows))
+            same_object = object_can_have_parts(multipart, is_saved_object(layer, target.fid))
+            result.append(ObjectParts(key=target.key, parts=rows, same_object=same_object))
     return result
 
 

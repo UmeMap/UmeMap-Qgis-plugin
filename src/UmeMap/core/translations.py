@@ -106,6 +106,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "Överlappet blir kvar, och systemet kommer neka vid sparande.",
         "Part {0} (stays in the object)": "Del {0} (behålls i objektet)",
         "Part {0}": "Del {0}",
+        "Same object": "Samma objekt",
         "Own object": "Eget objekt",
         "Remove": "Ta bort",
         "< 0.1 m²": "< 0,1 m²",
@@ -113,19 +114,25 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "Area {0}": "Yta {0}",
         "1 is kept": "1 behålls",
         "{0} are kept": "{0} behålls",
+        "{0} stay in the same object": "{0} stannar i samma objekt",
         "1 becomes a separate object": "1 blir ett eget objekt",
         "{0} become separate objects": "{0} blir egna objekt",
         "1 is removed": "1 tas bort",
         "{0} are removed": "{0} tas bort",
         "Your area becomes {0} parts: {1}.": "Din yta blir {0} delar: {1}.",
+        "Your area becomes {0} parts in the same object.": "Din yta blir {0} delar i samma objekt.",
+        "Your area is not saved yet, so it can't get several parts. The parts become separate objects with the same "
+        "data.":
+            "Din yta är inte sparad ännu och kan därför inte få flera delar. Delarna blir egna objekt med samma "
+            "uppgifter.",
         "1 small part (under 1 m² or narrower than 10 cm) is removed.":
             "1 liten del (under 1 m² eller smalare än 10 cm) tas bort.",
         "{0} small parts (under 1 m² or narrower than 10 cm) are removed.":
             "{0} små delar (under 1 m² eller smalare än 10 cm) tas bort.",
         "Small parts (under 1 m² or narrower than 10 cm) are removed.":
             "Små delar (under 1 m² eller smalare än 10 cm) tas bort.",
-        "{0} allows only one area per object. Areas that become several parts can be split.":
-            "{0} tillåter bara en yta per objekt. Ytor som blir flera delar kan delas upp.",
+        "Areas in {0} that become several parts become one object with several parts.":
+            "Ytor i {0} som blir flera delar blir ett objekt med flera delar.",
         "Split areas that become several parts into several objects with the same data":
             "Dela upp ytor som blir flera delar i flera objekt med samma uppgifter",
         "The areas in {0} will be clipped but not saved.": "Ytorna i {0} blir klippta men inte sparade.",
@@ -138,10 +145,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "Your area: could not be changed: {0}": "Din yta: kunde inte ändras: {0}",
         "{0}: entirely within your area, not changed: {1}":
             "{0}: ligger helt inom din yta, ändrades inte: {1}",
-        "{0}: some objects would become several parts, and the layer allows only one area per object, so they were "
-        "not changed.":
-            "{0}: några objekt skulle bli flera delar, och lagret tillåter bara en yta per objekt, så de ändrades "
-            "inte.",
+        "{0}: some objects would become several parts, but they are not saved yet, so they were not changed.":
+            "{0}: några objekt skulle bli flera delar, men de är inte sparade ännu, så de ändrades inte.",
         "{0}: could not be changed: {1}": "{0}: kunde inte ändras: {1}",
         "{0}: objects not found: {1}": "{0}: objekt hittades inte: {1}",
         "{0}: objects that no longer overlap your area, not changed: {1}":

@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set
 
-from qgis.core import Qgis, QgsDataSourceUri, QgsMapLayer, QgsProject, QgsVectorLayer, QgsWkbTypes
+from qgis.core import Qgis, QgsDataSourceUri, QgsMapLayer, QgsProject, QgsVectorLayer
 from qgis.PyQt.QtCore import QEventLoop, QTimer
 from qgis.PyQt.QtWidgets import QAction, QApplication
 
@@ -424,10 +424,10 @@ class OverlapWatcher:
 
     def _split_items(self, choices: dict) -> List[SplitItem]:
         """
-        Where clipping can leave several parts in a layer for single parts.
+        Where clipping can leave an object in several parts.
 
         The edited area is worked out here. A neighbour layer is not read, which would block QGIS while the
-        server answers, so it only says whether the layer holds single parts.
+        server answers, so every neighbour layer gets the offer.
         """
         layer_id = self._view_layer_id
         layer = QgsProject.instance().mapLayer(layer_id) if layer_id else None
@@ -442,9 +442,7 @@ class OverlapWatcher:
         items: List[SplitItem] = []
         for kind, payload in plan.steps():
             if kind == "neighbour":
-                neighbour = find_wfs_layer(wfs_url or "", payload.type_name, layer_id)
-                if neighbour is not None and not QgsWkbTypes.isMultiType(neighbour.wkbType()):
-                    items.append(SplitItem(scope=payload.identity, title=payload.title))
+                items.append(SplitItem(scope=payload.identity, title=payload.title))
             else:
                 targets, _ = plan_trim(filter_objects(objects, payload), unsaved_fids(layer))
                 parts = preview_parts(layer, targets)
@@ -489,7 +487,7 @@ class OverlapWatcher:
         """
         Clip the neighbour layers, then the edited area, and check again. Returns what could not be done.
 
-        :param splits: Neighbour layer identity to whether parts of its areas may become separate objects
+        :param splits: Neighbour layer identity to whether parts of its areas become separate objects
         :param parts: Key of an edited object to its PartChoices
         :param clipped_titles: Filled with the titles of the neighbour layers where an object was clipped
         """
@@ -564,8 +562,8 @@ class OverlapWatcher:
         if report.empty:
             lines.append(self._tr("{0}: entirely within your area, not changed: {1}").format(title, report.empty))
         if report.split:
-            lines.append(self._tr("{0}: some objects would become several parts, and the layer allows only one "
-                                  "area per object, so they were not changed.").format(title))
+            lines.append(self._tr("{0}: some objects would become several parts, but they are not saved yet, so "
+                                  "they were not changed.").format(title))
         if report.failed:
             lines.append(self._tr("{0}: could not be changed: {1}").format(title, report.failed))
         if report.not_found:

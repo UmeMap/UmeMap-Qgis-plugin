@@ -22,11 +22,12 @@ from ...core.wfs_utils import parse_wfs_data_source
 from .overlap_defaults import geometry_default_fields, recalculate_changed_object
 from .overlap_model import (
     MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT, TRIM_SPLIT_INTO, Overlap,
-    drop_resolved_overlaps, geojson_to_wkt, neighbour_ids, overlap_identity, padded_extent, pick_pk_field,
-    polygonal_geometry, read_feature_id, shrink_distance, still_overlaps,
+    drop_resolved_overlaps, geojson_to_wkt, neighbour_ids, object_can_have_parts, overlap_identity, padded_extent,
+    pick_pk_field, polygonal_geometry, read_feature_id, shrink_distance, still_overlaps,
 )
 from .overlap_trim import add_part_features, area_meter_for, cut_geometry, valid_geometry
 from .project_layers import find_wfs_layer
+from .snapshot import is_saved_object
 
 MAX_ERROR_LENGTH = 300
 
@@ -61,7 +62,7 @@ def clip_neighbours(layer: Optional[QgsVectorLayer], title: str, overlaps: List[
     :param edited_geometry: Gives the current geometry of an edited object from its key
     :param edited_crs: CRS of the edited layer, which the overlap and edited geometries are in
     :param command_text: Name of the edit command, shown in the undo list
-    :param allow_split: True to make the extra parts of an object new objects in a single-part layer
+    :param allow_split: True to make the extra parts of an object new objects, instead of one object with several parts
     :return: What happened
     """
     report = NeighbourReport(title=title)
@@ -115,7 +116,8 @@ def _changes(layer: QgsVectorLayer, pk_field: str, by_id: Dict[str, List[str]], 
             report.no_overlap += 1
             continue
 
-        outcome, new_geometry = cut_geometry(geometry, cut, meter, multipart, allow_split)
+        can_hold_parts = object_can_have_parts(multipart, is_saved_object(layer, feature.id()))
+        outcome, new_geometry = cut_geometry(geometry, cut, meter, can_hold_parts, allow_split, multipart)
         if outcome == TRIM_OK:
             changes.append((feature, new_geometry, []))
             report.fids[pk] = feature.id()

@@ -29,7 +29,7 @@ from .overlap_model import (
     ACTION_CLIP_MINE, ACTION_CLIP_THEIRS, PART_REMOVE, SPLIT_OWN, AffectedLayer, Overlap, SplitItem, action_description,
     action_explanation, affected_layers, allowed_actions, is_edited_layer, object_count_text, own_layer_count_text,
     PartChoices, parts_signature, parts_summary, resolve_part_choices, sanitize_choices, save_notice,
-    save_order_text, small_parts_note, small_parts_text, split_note,
+    save_order_text, small_parts_note, small_parts_text, split_note, unsaved_area_note,
 )
 from .parts_widget import PartHighlighter, PartsTable, use_plain_list_view
 from .project_layers import project_wfs_layers
@@ -838,8 +838,11 @@ class AffectedLayersDialog(QDialog):
                 below.append(_muted_label(self._tr("Area {0}").format(number)))
             small = [part.small for part in parts.parts]
             areas = [part.area for part in parts.parts]
-            choices = resolve_part_choices(self._part_choices.get(parts.key), small, areas)
-            table = PartsTable(parts.parts, choices, self._tr, self._theme.tint_color, decimal_point)
+            choices = resolve_part_choices(self._part_choices.get(parts.key), small, areas, parts.same_object)
+            if not parts.same_object:
+                below.append(_wrapped_label(unsaved_area_note(self._tr), "muted"))
+            table = PartsTable(parts.parts, choices, self._tr, self._theme.tint_color, decimal_point,
+                               parts.same_object)
             table.changed.connect(self._update_parts_texts)
             table.highlighted.connect(self._highlighter.show)
             self._part_tables[parts.key] = table
@@ -869,7 +872,7 @@ class AffectedLayersDialog(QDialog):
         """An info box that offers to make the parts of an area separate objects, with a checkbox."""
         note, check_text = split_note(item, self._tr)
         check = QCheckBox()
-        check.setChecked(self._splits.get(item.scope, True))
+        check.setChecked(self._splits.get(item.scope, False))
         check.toggled.connect(lambda checked, scope=item.scope: self._splits.__setitem__(scope, checked))
         self._split_checks[item.scope] = check
         return self._info_box_with(_wrapped_label(note), self._check_line(check, check_text),
