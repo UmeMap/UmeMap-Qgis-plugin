@@ -9,7 +9,7 @@ for: the callback runs from the event loop when the answer arrives, or when the 
 aborted after a timeout.
 """
 
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from qgis.core import Qgis, QgsNetworkAccessManager, QgsVectorLayer
 from qgis.PyQt.QtCore import QTimer, QUrl
@@ -19,11 +19,11 @@ from ...core.auth_manager import AuthManager
 from ...core.http_client import MAX_REDIRECTS, REDIRECT_STATUS_CODES, HttpResponse
 from ...ui.utils import log
 from .overlap_model import (
-    REQUEST_TIMEOUT_SECONDS, Overlap, OverlapResponseError, SnapshotEntry, build_overlaps_url, build_request_body,
-    parse_overlap_response,
+    REQUEST_TIMEOUT_SECONDS, Overlap, OverlapFailure, OverlapResponseError, SnapshotEntry, build_overlaps_url,
+    build_request_body, failure_from_response, parse_overlap_response, split_entries,
 )
 
-DoneCallback = Callable[[List[Overlap], str], None]
+DoneCallback = Callable[[List[Overlap], Optional[OverlapFailure]], None]
 
 
 class OverlapRequest:
@@ -35,7 +35,7 @@ class OverlapRequest:
         :param url: Request URL
         :param body: JSON body
         :param headers: HTTP headers, e.g. from AuthManager.get_headers_from_layer
-        :param on_done: Called once with (overlaps, "") or ([], reason), unless the request is aborted
+        :param on_done: Called once with (overlaps, None) or ([], failure), unless the request is aborted
         :param timeout_seconds: The request is aborted if it has not finished by then
         """
         self._body = body
@@ -113,8 +113,58 @@ class OverlapRequest:
         self._on_done(*_read_response(response))
 
 
+class OverlapRequestGroup:
+    """
+    The requests that check one set of geometries, in groups the server accepts.
+
+    The groups are sent one after the other, so each has its own time to answer. The callback runs once, when
+    every group has been answered, with all the overlaps; or as soon as one group fails, with that failure.
+    """
+
+    def __init__(self, url: str, groups: List[bytes], headers: Dict[str, str], on_done: DoneCallback):
+        """
+        :param url: Request URL
+        :param groups: JSON body of each group
+        :param headers: HTTP headers, e.g. from AuthManager.get_headers_from_layer
+        :param on_done: Called once with (all overlaps, None) or ([], failure), unless the requests are aborted
+        """
+        self._url = url
+        self._bodies = list(groups)
+        self._headers = headers
+        self._on_done = on_done
+        self._answers: List[List[Overlap]] = []
+        self._finished = False
+        self._request: Optional[OverlapRequest] = None
+        self._send_next()
+
+    def abort(self) -> None:
+        """Cancel the request in flight and the groups not sent; the callback is not called."""
+        self._finished = True
+        request, self._request = self._request, None
+        if request is not None:
+            request.abort()
+
+    def _send_next(self) -> None:
+        self._request = OverlapRequest(self._url, self._bodies[len(self._answers)], self._headers, self._on_group_done)
+
+    def _on_group_done(self, overlaps: List[Overlap], failure: Optional[OverlapFailure]) -> None:
+        if self._finished:
+            return
+        self._request = None
+        if failure is not None:
+            self._finished = True
+            self._on_done([], failure)
+            return
+        self._answers.append(overlaps)
+        if len(self._answers) < len(self._bodies):
+            self._send_next()
+            return
+        self._finished = True
+        self._on_done([overlap for answer in self._answers for overlap in answer], None)
+
+
 def start_overlap_request(layer: QgsVectorLayer, wfs_url: str, type_name: str, entries: List[SnapshotEntry],
-                          on_done: DoneCallback) -> OverlapRequest:
+                          on_done: DoneCallback, deleted_feature_ids: Sequence[str] = ()) -> OverlapRequestGroup:
     """
     Ask the server where the geometries overlap objects in related layers.
 
@@ -122,19 +172,21 @@ def start_overlap_request(layer: QgsVectorLayer, wfs_url: str, type_name: str, e
     :param wfs_url: WFS service URL of the layer
     :param type_name: WFS type name of the layer
     :param entries: Geometries to check
-    :param on_done: Called with (overlaps, "") on success, ([], reason) if the request failed
-    :return: The request, which can be aborted
+    :param on_done: Called with (overlaps, None) on success, ([], failure) if a request failed
+    :param deleted_feature_ids: Primary keys of all objects deleted in the edit buffer, which the server leaves out;
+        every group of at most MAX_FEATURES_PER_REQUEST geometries carries all of them
+    :return: The requests, which can be aborted
     """
-    return OverlapRequest(
-        build_overlaps_url(wfs_url, type_name), build_request_body(entries),
-        AuthManager.get_headers_from_layer(layer), on_done)
+    bodies = [build_request_body(group, deleted_feature_ids) for group in split_entries(entries)]
+    return OverlapRequestGroup(
+        build_overlaps_url(wfs_url, type_name), bodies, AuthManager.get_headers_from_layer(layer), on_done)
 
 
 def _read_response(response: HttpResponse):
     if response.status_code != 200:
-        return [], response.describe_error()
+        return [], failure_from_response(response.status_code, response.content, response.describe_error())
     try:
-        return parse_overlap_response(response.content), ""
+        return parse_overlap_response(response.content), None
     except OverlapResponseError as error:
         log(f"GetOverlaps returned an unusable answer: {error}", Qgis.MessageLevel.Warning)
-        return [], str(error)
+        return [], OverlapFailure(response.status_code, str(error))

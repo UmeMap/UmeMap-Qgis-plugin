@@ -64,6 +64,17 @@ class BuildRequestTests(unittest.TestCase):
     def test_empty_body(self):
         self.assertEqual(json.loads(model.build_request_body([])), {"features": []})
 
+    def test_body_has_the_deleted_feature_ids_when_there_are_any(self):
+        entries = [model.SnapshotEntry(key="new:-1", feature_id=None, geometry=SQUARE)]
+        body = json.loads(model.build_request_body(entries, ["7", "9"]).decode("utf-8"))
+        self.assertEqual(body["deletedFeatureIds"], ["7", "9"])
+        self.assertEqual(len(body["features"]), 1)
+
+    def test_body_leaves_out_deleted_feature_ids_when_there_are_none(self):
+        entries = [model.SnapshotEntry(key="new:-1", feature_id=None, geometry=SQUARE)]
+        self.assertNotIn("deletedFeatureIds", json.loads(model.build_request_body(entries)))
+        self.assertNotIn("deletedFeatureIds", json.loads(model.build_request_body(entries, [])))
+
 
 class ParseResponseTests(unittest.TestCase):
     def test_empty_collection_means_no_overlaps(self):
@@ -90,11 +101,46 @@ class ParseResponseTests(unittest.TestCase):
         for value in ("true", 1, None, "yes", [True]):
             self.assertFalse(writable(writable=value), value)
 
+    def test_type_names_and_repository_layer_code_are_read(self):
+        overlap = model.parse_overlap_response(_response(
+            _feature(typeNames=["UmeMap:Fastigheter", "UmeMap:FastigheterVariant"], repositoryLayerCode="FAST")))[0]
+        self.assertEqual(overlap.type_names, ["UmeMap:Fastigheter", "UmeMap:FastigheterVariant"])
+        self.assertEqual(overlap.repository_layer_code, "FAST")
+
+    def test_type_names_are_empty_from_an_older_server(self):
+        overlap = model.parse_overlap_response(_response(_feature()))[0]
+        self.assertEqual(overlap.type_names, [])
+        self.assertIsNone(overlap.repository_layer_code)
+
+    def test_type_names_that_are_not_a_list_of_names_are_ignored(self):
+        for value in (None, "UmeMap:Fastigheter", 5, {}):
+            overlap = model.parse_overlap_response(_response(_feature(typeNames=value, repositoryLayerCode=None)))[0]
+            self.assertEqual(overlap.type_names, [], value)
+            self.assertIsNone(overlap.repository_layer_code)
+        overlap = model.parse_overlap_response(_response(_feature(typeNames=["A", "", None, "B"])))[0]
+        self.assertEqual(overlap.type_names, ["A", "B"])
+
     def test_missing_geometry_and_properties_are_tolerated(self):
         overlaps = model.parse_overlap_response(_response({"type": "Feature", "geometry": None}))
         self.assertEqual(len(overlaps), 1)
         self.assertIsNone(overlaps[0].geometry)
         self.assertEqual(overlaps[0].area, 0.0)
+
+    def test_an_overlap_in_a_layer_the_user_may_not_read_has_no_shape_and_no_names(self):
+        overlap = model.parse_overlap_response(_response(_feature(
+            type_name="", title="Hemligt", geometry=None, area=None, layerCode="", typeNames=[],
+            repositoryLayerCode=None, overlappingFeatureId=None)))[0]
+        self.assertIsNone(overlap.geometry)
+        self.assertEqual(overlap.area, 0.0)
+        self.assertEqual(overlap.type_name, "")
+        self.assertEqual(overlap.type_names, [])
+        self.assertEqual(overlap.overlapping_feature_id, "")
+        self.assertIsNone(overlap.repository_layer_code)
+        self.assertEqual(overlap.layer_title, "Hemligt")
+
+    def test_a_null_title_is_read_as_an_empty_title(self):
+        overlap = model.parse_overlap_response(_response(_feature(type_name="", title=None, geometry=None)))[0]
+        self.assertEqual(overlap.layer_title, "")
 
     def test_byte_order_mark_is_accepted(self):
         self.assertEqual(model.parse_overlap_response(b"\xef\xbb\xbf" + _response()), [])
@@ -168,6 +214,34 @@ class AffectedLayersTests(unittest.TestCase):
         layers = model.affected_layers(overlaps, [], SERVICE)
         self.assertEqual([(layer.title, layer.overlap_count) for layer in layers], [("Lager A", 2), ("Lager B", 1)])
 
+    def test_variant_of_the_table_in_the_project_marks_the_layer_in_map(self):
+        overlap = model.Overlap("k", "C", "Fastigheter", "UmeMap:Fastigheter", "1", 1.0,
+                                type_names=["UmeMap:Fastigheter", "UmeMap:FastigheterVariant"])
+        layers = model.affected_layers([overlap], _existing("umemap:fastighetervariant"), SERVICE)
+        self.assertTrue(layers[0].in_map)
+        self.assertFalse(layers[0].addable)
+        self.assertEqual(layers[0].type_name, "UmeMap:Fastigheter")
+
+    def test_type_name_is_the_reserve_when_type_names_is_missing_or_empty(self):
+        for type_names in ([], None):
+            overlap = model.Overlap("k", "C", "Fastigheter", "UmeMap:Fastigheter", "1", 1.0)
+            if type_names is not None:
+                overlap.type_names = type_names
+            self.assertTrue(model.affected_layers([overlap], _existing("Fastigheter"), SERVICE)[0].in_map)
+            self.assertFalse(model.affected_layers([overlap], _existing("Variant"), SERVICE)[0].in_map)
+
+    def test_type_names_decide_when_they_are_given(self):
+        overlap = model.Overlap("k", "C", "Fastigheter", "UmeMap:Fastigheter", "1", 1.0, type_names=["UmeMap:Other"])
+        self.assertFalse(model.affected_layers([overlap], _existing("Fastigheter"), SERVICE)[0].in_map)
+
+    def test_matches_type_name(self):
+        self.assertTrue(model.matches_type_name("UmeMap:A", ["UmeMap:A", "UmeMap:B"], "b"))
+        self.assertTrue(model.matches_type_name("UmeMap:A", [], "a"))
+        self.assertFalse(model.matches_type_name("UmeMap:A", ["UmeMap:B"], "a"))
+        self.assertFalse(model.matches_type_name("UmeMap:A", [], ""))
+        self.assertFalse(model.matches_type_name("", [], "a"))
+        self.assertFalse(model.matches_type_name("UmeMap:A", ["", None], None))
+
     def test_layer_with_the_same_type_name_from_another_service_is_not_in_the_map(self):
         other = [("https://other/umemap.api/wfs", "UmeMap:Fastigheter"), (None, "UmeMap:Bryggor")]
         layers = model.affected_layers(self._overlaps(), other, SERVICE)
@@ -179,6 +253,51 @@ class AffectedLayersTests(unittest.TestCase):
         self.assertFalse(model.same_service("http://host/wfs", "https://host/wfs"))
         self.assertFalse(model.same_service("", ""))
         self.assertFalse(model.same_service(None, "https://host/wfs"))
+
+    @staticmethod
+    def _hidden(title, key="new:-1"):
+        """An overlap as the server sends it for a layer the user may not read."""
+        return model.parse_overlap_response(_response(_feature(
+            type_name="", title=title, key=key, geometry=None, area=None, layerCode="", typeNames=[],
+            overlappingFeatureId=None)))[0]
+
+    def test_a_layer_without_a_title_gets_the_title_given_for_unknown_layers(self):
+        layers = model.affected_layers([self._hidden(None)], [], SERVICE, "Unknown layer")
+        self.assertEqual([layer.title for layer in layers], ["Unknown layer"])
+        self.assertFalse(layers[0].addable)
+        self.assertFalse(layers[0].writable)
+        self.assertEqual(layers[0].area, 0.0)
+
+    def test_layers_without_a_title_are_grouped_as_one_unknown_layer(self):
+        overlaps = [self._hidden(None, "a"), self._hidden("", "b"), self._hidden(None, "c")]
+        layers = model.affected_layers(overlaps, [], SERVICE, "Unknown layer")
+        self.assertEqual([(layer.title, layer.overlap_count) for layer in layers], [("Unknown layer", 3)])
+
+    def test_the_identity_of_an_unknown_layer_matches_its_overlaps(self):
+        overlaps = [self._hidden(None), self._hidden(None, "b")]
+        layers = model.affected_layers(overlaps, [], SERVICE, "Unknown layer")
+        self.assertEqual({model.overlap_identity(overlap) for overlap in overlaps}, {layers[0].identity})
+        plan = model.build_plan(layers, {layers[0].identity: model.ACTION_CLIP_MINE}, overlaps, "UmeMap:Bostad")
+        self.assertEqual(plan.neighbours, [])
+        self.assertEqual(plan.own_identities, [])
+
+    def test_unknown_layers_stay_apart_from_layers_with_a_title(self):
+        overlaps = [self._hidden(None), self._hidden("Hemligt", "b")]
+        layers = model.affected_layers(overlaps, [], SERVICE, "Unknown layer")
+        self.assertEqual(sorted(layer.title for layer in layers), ["Hemligt", "Unknown layer"])
+        self.assertEqual(len({layer.identity for layer in layers}), 2)
+
+    def test_a_layer_without_a_shape_can_only_be_left_alone(self):
+        layers = model.affected_layers([self._hidden("Hemligt")], [], SERVICE, "Unknown layer")
+        self.assertFalse(layers[0].has_shape)
+        self.assertEqual(model.allowed_actions(layers[0], "UmeMap:Bostad"), [model.ACTION_NOTHING])
+        chosen = model.sanitize_choices(layers, {layers[0].identity: model.ACTION_CLIP_MINE}, "UmeMap:Bostad")
+        self.assertEqual(chosen, {layers[0].identity: model.ACTION_NOTHING})
+
+    def test_a_layer_with_shapes_keeps_its_choices(self):
+        layers = model.affected_layers(self._overlaps(), [], SERVICE, "Unknown layer")
+        self.assertTrue(all(layer.has_shape for layer in layers))
+        self.assertEqual(model.allowed_actions(layers[0], "UmeMap:Bostad")[0], model.ACTION_CLIP_MINE)
 
     def test_no_overlaps_gives_no_layers(self):
         self.assertEqual(model.affected_layers([], _existing("A"), SERVICE), [])
@@ -678,6 +797,22 @@ class ExplanationTests(unittest.TestCase):
         self.assertFalse(model.is_edited_layer(_layer("Fast", "UmeMap:Fast"), self.EDITED))
         self.assertFalse(model.is_edited_layer(_layer("Fast", ""), ""))
 
+    def test_neighbour_step_carries_the_type_names_of_the_layer(self):
+        overlap = model.Overlap("k", "C", "Fast", "UmeMap:Fast", "1", 1.0, SQUARE, writable=True,
+                                type_names=["UmeMap:Fast", "UmeMap:FastVariant"])
+        layers = model.affected_layers([overlap], [], SERVICE)
+        plan = model.build_plan(layers, {layers[0].identity: model.ACTION_CLIP_THEIRS}, [overlap], "UmeMap:Bostad")
+        self.assertEqual(plan.neighbours[0].type_names, ["UmeMap:Fast", "UmeMap:FastVariant"])
+
+    def test_edited_layer_is_found_through_the_type_names_of_its_table(self):
+        layer = model.AffectedLayer(title="Bostad", type_name="UmeMap:Bostad",
+                                    type_names=["UmeMap:Bostad", "UmeMap:BostadVariant"])
+        self.assertTrue(model.is_edited_layer(layer, "UmeMap:BostadVariant"))
+        self.assertFalse(model.is_edited_layer(layer, "UmeMap:Annat"))
+        self.assertNotIn(model.ACTION_CLIP_THEIRS, model.allowed_actions(
+            model.AffectedLayer(title="Bostad", type_name="UmeMap:Bostad", writable=True,
+                                type_names=["UmeMap:Bostad", "UmeMap:BostadVariant"]), "UmeMap:BostadVariant"))
+
     def test_own_layer_count_text(self):
         self.assertEqual(model.own_layer_count_text(1, lambda text: text), "1 other object in the same layer")
         self.assertEqual(model.own_layer_count_text(2, lambda text: text), "2 other objects in the same layer")
@@ -907,6 +1042,13 @@ class SeenResultsTests(unittest.TestCase):
         self.assertTrue(seen.is_new("L", [_overlap(area=3.5)]))
         self.assertTrue(seen.is_new("L", [_overlap(feature_id="43", area=3.5)]))
 
+    def test_another_hidden_layer_is_a_new_answer(self):
+        seen = model.SeenResults()
+        hidden = model.Overlap("k", "", "Hemligt A", "", "", 0.0)
+        other = model.Overlap("k", "", "Hemligt B", "", "", 0.0)
+        self.assertTrue(seen.is_new("L", [hidden]))
+        self.assertTrue(seen.is_new("L", [other]))
+
     def test_tiny_area_difference_is_the_same_answer(self):
         seen = model.SeenResults()
         seen.is_new("L", [_overlap(area=2.5)])
@@ -993,8 +1135,66 @@ class BackoffTests(unittest.TestCase):
         backoff.record_success("host")
         self.assertFalse(backoff.blocked("host", 1.0))
 
+    def test_remaining_time_of_a_pause(self):
+        backoff = model.Backoff(30)
+        self.assertEqual(backoff.remaining("host", 0.0), 0.0)
+        backoff.record_failure("host", 100.0)
+        self.assertEqual(backoff.remaining("host", 110.0), 20.0)
+        self.assertEqual(backoff.remaining("host", 140.0), 0.0)
+        self.assertEqual(backoff.remaining("other", 110.0), 0.0)
+
     def test_host_of_url(self):
         self.assertEqual(model.host_of("https://Host.Example:8443/umemap.api/wfs"), "host.example:8443")
+
+
+class RequestGroupTests(unittest.TestCase):
+    @staticmethod
+    def _entries(count):
+        return [model.SnapshotEntry(key=str(index), feature_id=str(index), geometry=SQUARE) for index in range(count)]
+
+    def test_up_to_the_limit_is_one_group(self):
+        self.assertEqual([len(group) for group in model.split_entries(self._entries(100))], [100])
+        self.assertEqual(model.MAX_FEATURES_PER_REQUEST, 100)
+
+    def test_more_than_the_limit_is_split_in_order(self):
+        groups = model.split_entries(self._entries(250))
+        self.assertEqual([len(group) for group in groups], [100, 100, 50])
+        self.assertEqual([entry.key for group in groups for entry in group], [str(index) for index in range(250)])
+
+    def test_no_entries_is_one_empty_group(self):
+        self.assertEqual(model.split_entries([]), [[]])
+
+    def test_every_group_carries_all_deleted_ids(self):
+        deleted = ["7", "9"]
+        for group in model.split_entries(self._entries(150)):
+            body = json.loads(model.build_request_body(group, deleted).decode("utf-8"))
+            self.assertEqual(body["deletedFeatureIds"], deleted)
+
+
+class FailureTests(unittest.TestCase):
+    def test_network_error_timeout_and_server_errors_pause(self):
+        for status in (0, 500, 502, 503, 504):
+            self.assertEqual(model.OverlapFailure(status, "x").kind, model.FAILURE_PAUSE, status)
+
+    def test_unusable_answer_pauses(self):
+        self.assertEqual(model.OverlapFailure(200, "not a FeatureCollection").kind, model.FAILURE_PAUSE)
+
+    def test_not_logged_in_and_not_allowed_do_not_pause(self):
+        self.assertEqual(model.OverlapFailure(401, "x").kind, model.FAILURE_AUTH)
+        self.assertEqual(model.OverlapFailure(403, "x").kind, model.FAILURE_AUTH)
+
+    def test_other_client_errors_do_not_pause(self):
+        for status in (400, 404, 413, 422):
+            self.assertEqual(model.OverlapFailure(status, "x").kind, model.FAILURE_REJECTED, status)
+
+    def test_server_error_text_is_read(self):
+        failure = model.failure_from_response(400, '{"error": "Too many features"}'.encode("utf-8"), "HTTP 400")
+        self.assertEqual((failure.status, failure.reason, failure.server_message),
+                         (400, "HTTP 400", "Too many features"))
+
+    def test_missing_or_unreadable_error_text_is_empty(self):
+        for content in (b"", b"<html>Bad request</html>", b"[]", b'{"error": 5}', b'{"other": "x"}', b"\xff\xfe"):
+            self.assertEqual(model.failure_from_response(400, content, "HTTP 400").server_message, "", content)
 
 
 class OverlapStoreTests(unittest.TestCase):
@@ -1020,6 +1220,41 @@ class OverlapStoreTests(unittest.TestCase):
         store = model.OverlapStore()
         store.update("L", [("a", -1), ("b", -2)], [_overlap(key="a"), _overlap(key="b")])
         self.assertEqual(len(store.overlaps("L")), 2)
+
+    def test_clipping_against_one_layer_leaves_the_overlaps_with_the_others(self):
+        store = model.OverlapStore()
+        neighbour_b = "UmeMap:B"
+        neighbour_c = "UmeMap:C"
+        store.update("L", [("a", 7)],
+                     [_overlap(key="a", type_name=neighbour_b), _overlap(key="a", type_name=neighbour_c)])
+        store.remove_overlaps("L", ["a"], [model.layer_identity(neighbour_c, "Fastigheter")])
+        self.assertEqual([overlap.type_name for overlap in store.overlaps("L")], [neighbour_b])
+        self.assertEqual(store.fids("L"), [7])
+
+    def test_clipping_only_changes_the_given_objects(self):
+        store = model.OverlapStore()
+        store.update("L", [("a", 7), ("b", 8)], [_overlap(key="a"), _overlap(key="b")])
+        store.remove_overlaps("L", ["a"], [model.layer_identity("UmeMap:Fastigheter", "Fastigheter")])
+        self.assertEqual([overlap.key for overlap in store.overlaps("L")], ["b"])
+        self.assertEqual([key for key, _, _ in store.objects("L")], ["b"])
+
+    def test_clipping_an_unknown_object_or_layer_changes_nothing(self):
+        store = model.OverlapStore()
+        store.update("L", [("a", 7)], [_overlap(key="a")])
+        store.remove_overlaps("L", ["zzz"], ["title:x"])
+        store.remove_overlaps("other", ["a"], ["title:x"])
+        self.assertEqual(len(store.overlaps("L")), 1)
+
+    def test_layers_with_overlaps(self):
+        store = model.OverlapStore()
+        store.update("L1", [("a", 7)], [_overlap(key="a")])
+        store.update("L2", [("b", 8)], [])
+        store.update("L3", [("c", 9)], [_overlap(key="c")])
+        self.assertEqual(store.layer_ids_with_overlaps(), ["L1", "L3"])
+        store.clear("L1")
+        self.assertEqual(store.layer_ids_with_overlaps(), ["L3"])
+        store.retain("L3", [])
+        self.assertEqual(store.layer_ids_with_overlaps(), [])
 
     def test_deleted_or_undone_object_is_dropped(self):
         store = model.OverlapStore()

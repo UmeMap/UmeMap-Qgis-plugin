@@ -384,7 +384,7 @@ class AffectedLayersDialog(QDialog):
         """
         self._apply_theme()
         self._set_final(False)
-        layers = affected_layers(overlaps, project_wfs_layers(), wfs_url)
+        layers = affected_layers(overlaps, project_wfs_layers(), wfs_url, self._tr("Unknown layer"))
         unchanged = (self.isVisible() and edited_layer_id == self._edited_layer_id
                      and [layer.identity for layer in layers] == [layer.identity for layer in self._layers])
         self._wfs_url = wfs_url

@@ -3,12 +3,12 @@
 Project Layers - Finds the WFS layers in the project by service and type name.
 """
 
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from qgis.core import QgsProject, QgsVectorLayer
 
 from ...core.wfs_utils import parse_wfs_data_source
-from .overlap_model import normalize_type_name, same_service
+from .overlap_model import matches_type_name, same_service
 
 
 def project_wfs_layers() -> List[Tuple[Optional[str], Optional[str]]]:
@@ -20,21 +20,21 @@ def project_wfs_layers() -> List[Tuple[Optional[str], Optional[str]]]:
     return layers
 
 
-def find_wfs_layer(wfs_url: str, type_name: str, exclude_layer_id: str = "") -> Optional[QgsVectorLayer]:
+def find_wfs_layer(wfs_url: str, type_name: str, exclude_layer_id: str = "",
+                   type_names: Iterable[str] = ()) -> Optional[QgsVectorLayer]:
     """
     The valid project layer that shows the given WFS layer of the given service.
 
     :param wfs_url: WFS service URL
     :param type_name: WFS type name
     :param exclude_layer_id: Id of a layer that is not wanted, e.g. the edited layer
+    :param type_names: Type names of every layer on the same table; any of them is a match
     """
-    wanted = normalize_type_name(type_name)
-    if not wanted:
-        return None
+    type_names = list(type_names)
     for candidate in QgsProject.instance().mapLayers().values():
         if not isinstance(candidate, QgsVectorLayer) or candidate.id() == exclude_layer_id or not candidate.isValid():
             continue
         url, name = parse_wfs_data_source(candidate)
-        if normalize_type_name(name) == wanted and same_service(url, wfs_url):
+        if matches_type_name(type_name, type_names, name) and same_service(url, wfs_url):
             return candidate
     return None

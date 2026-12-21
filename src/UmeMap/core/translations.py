@@ -72,6 +72,10 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "The overlap is being updated. Try again in a moment.":
             "Överlappet uppdateras. Försök igen om en stund.",
         "Show the overlap dialog": "Visa överlappsdialogen",
+        "The server did not accept your login, so overlaps can't be checked.":
+            "Servern godtog inte din inloggning, så överlapp kan inte kontrolleras.",
+        "You do not have permission to check overlaps, so they can't be shown.":
+            "Du har inte behörighet att kontrollera överlapp, så de kan inte visas.",
 
         # Overlap dialog
         "Back": "Tillbaka",
@@ -170,6 +174,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
             "Du har inte behörighet att läsa lagret, så det kan inte läggas till i kartan.",
         "Add to map": "Lägg till i kartan",
         "No permission": "Ingen behörighet",
+        "Unknown layer": "Okänt lager",
         "Cancel": "Avbryt",
     },
 }

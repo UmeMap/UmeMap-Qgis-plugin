@@ -19,17 +19,19 @@ from qgis.core import (
 )
 
 from ...core.wfs_utils import parse_wfs_data_source
+from ...ui.utils import log
 from .overlap_defaults import geometry_default_fields, recalculate_changed_object
 from .overlap_model import (
-    MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT_INTO, Overlap,
+    FEATURE_ID_FIELDS, MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT_INTO, Overlap,
     drop_resolved_overlaps, geojson_to_wkt, neighbour_ids, object_can_have_parts, overlap_identity, padded_extent,
     pick_pk_field, polygonal_geometry, read_feature_id, shrink_distance, still_overlaps,
 )
 from .overlap_trim import add_part_features, area_meter_for, cut_geometry, geometry_for_layer, valid_geometry
 from .project_layers import find_wfs_layer
-from .snapshot import is_saved_object
+from .snapshot import deleted_fids, is_saved_object
 
 MAX_ERROR_LENGTH = 300
+_ID_FIELDS_LOWER = {name.lower() for name in FEATURE_ID_FIELDS}
 
 
 @dataclass
@@ -234,10 +236,13 @@ def drop_clipped_overlaps(overlaps: List[Overlap], edited_layer: QgsVectorLayer,
                           edited_geometry: Callable[[str], Optional[QgsGeometry]],
                           clipped: Mapping[str, Mapping[str, int]]) -> List[Overlap]:
     """
-    Drop the overlaps with neighbour objects whose unsaved geometry no longer overlaps the edited area.
+    Drop the overlaps with neighbour objects that the unsaved edits of their layer have resolved.
 
-    :param overlaps: Overlaps from the server, which still sees the saved neighbour geometries
-    :param edited_layer: The edited layer
+    Every neighbour layer in edit mode is judged on its whole edit buffer, whoever made the changes:
+    a deleted object no longer overlaps, a changed object is judged on its new geometry.
+
+    :param overlaps: Overlaps from the server, which still sees the saved neighbour objects
+    :param edited_layer: The edited layer, which is not judged here
     :param edited_geometry: Gives the current geometry of an edited object from its key
     :param clipped: Per neighbour layer id, primary key to feature id of the objects the plugin clipped
     :return: The overlaps that remain
@@ -249,25 +254,33 @@ def drop_clipped_overlaps(overlaps: List[Overlap], edited_layer: QgsVectorLayer,
 
     verdicts: Dict[int, Optional[bool]] = {}
     for group in groups.values():
-        layer = find_wfs_layer(wfs_url, group[0].type_name, edited_layer.id())
-        if layer is not None and layer.isEditable() and layer.isModified() and clipped.get(layer.id()):
-            verdicts.update(_verdicts(layer, group, edited_layer, edited_geometry, clipped[layer.id()]))
+        layer = find_wfs_layer(wfs_url, group[0].type_name, edited_layer.id(), group[0].type_names)
+        if layer is not None and layer.isEditable() and layer.isModified():
+            verdicts.update(_verdicts(layer, group, edited_layer, edited_geometry, clipped.get(layer.id()) or {}))
     return drop_resolved_overlaps(overlaps, lambda overlap: verdicts.get(id(overlap)))
 
 
 def _verdicts(layer: QgsVectorLayer, group: List[Overlap], edited_layer: QgsVectorLayer,
               edited_geometry: Callable[[str], Optional[QgsGeometry]],
-              fids: Mapping[str, int]) -> Dict[int, Optional[bool]]:
+              clipped_fids: Mapping[str, int]) -> Dict[int, Optional[bool]]:
     """
-    For each overlap with a clipped object: does it still exist, judged on the geometry in the edit buffer.
+    For each overlap with an object of the layer: does it still exist, judged on the edit buffer.
 
-    Only the edit buffer is read, so no request goes to the provider. An object whose changed geometry is
-    gone from the buffer (the clipping was undone) is unknown, so its overlap is kept.
+    A deleted object is resolved. A changed object is judged on its geometry in the buffer; one whose
+    changed geometry is gone from the buffer (the change was undone) is unknown, so its overlap is kept.
     """
     edit_buffer = layer.editBuffer()
     if edit_buffer is None:
         return {}
     changed = edit_buffer.changedGeometries()
+    deleted_fid_list = deleted_fids(layer)
+    if not changed and not deleted_fid_list:
+        return {}
+    wanted = {overlap.overlapping_feature_id.strip() for overlap in group}
+    fids = _changed_fids(layer, changed, wanted)
+    fids.update(clipped_fids)
+    deleted = _deleted_ids(layer)
+
     edited_crs = edited_layer.crs()
     to_edited = _transform(layer.crs(), edited_crs)
     area_meter = area_meter_for(edited_layer)
@@ -275,14 +288,59 @@ def _verdicts(layer: QgsVectorLayer, group: List[Overlap], edited_layer: QgsVect
 
     verdicts: Dict[int, Optional[bool]] = {}
     for overlap in group:
-        fid = fids.get(overlap.overlapping_feature_id.strip())
+        object_id = overlap.overlapping_feature_id.strip()
+        if object_id in deleted:
+            verdicts[id(overlap)] = False
+            continue
+        fid = fids.get(object_id)
         geometry = changed.get(fid) if fid is not None else None
-        neighbour = QgsGeometry(geometry) if geometry is not None else None
-        if neighbour is not None and to_edited is not None and not _transformed(neighbour, to_edited):
+        if geometry is None:
+            continue  # not changed in the buffer: nothing to judge
+        neighbour = QgsGeometry(geometry)
+        if to_edited is not None and not _transformed(neighbour, to_edited):
             neighbour = None
         verdicts[id(overlap)] = _still_overlaps(valid_geometry(edited_geometry(overlap.key)),
                                                 valid_geometry(neighbour), area_meter, shrink)
     return verdicts
+
+
+def _changed_fids(layer: QgsVectorLayer, changed: Mapping[int, QgsGeometry], wanted: set) -> Dict[str, int]:
+    """Primary key to feature id of the wanted objects that have a changed geometry in the edit buffer."""
+    fids: Dict[str, int] = {}
+    for fid, object_id in _read_object_ids(layer, layer, list(changed)).items():
+        if object_id in wanted:
+            fids[object_id] = fid
+    return fids
+
+
+def _deleted_ids(layer: QgsVectorLayer) -> set:
+    """Primary keys of the saved objects deleted in the edit buffer; empty if they can't be read."""
+    fids = list(deleted_fids(layer))
+    return set(_read_object_ids(layer, layer.dataProvider(), fids).values())
+
+
+def _read_object_ids(layer: QgsVectorLayer, source, fids: List[int]) -> Dict[int, str]:
+    """
+    Feature id to primary key of the given features, read in one request for the id attributes only.
+
+    A failed read gives nothing and is logged, so the overlaps with the layer are kept.
+    """
+    if not fids:
+        return {}
+    names = [name for name in layer.fields().names() if name.lower() in _ID_FIELDS_LOWER]
+    try:
+        request = QgsFeatureRequest().setFilterFids(fids).setFlags(QgsFeatureRequest.NoGeometry)
+        request.setSubsetOfAttributes(names, layer.fields())
+        result: Dict[int, str] = {}
+        for feature in source.getFeatures(request):
+            object_id = read_feature_id({name: feature[name] for name in names})
+            if object_id is not None:
+                result[feature.id()] = object_id
+        return result
+    except Exception as error:
+        log(f"The edited objects of '{layer.name()}' could not be read, so their overlaps are kept: "
+            f"{str(error)[:MAX_ERROR_LENGTH]}", Qgis.MessageLevel.Warning)
+        return {}
 
 
 def _still_overlaps(own: Optional[QgsGeometry], neighbour: Optional[QgsGeometry], area_meter,

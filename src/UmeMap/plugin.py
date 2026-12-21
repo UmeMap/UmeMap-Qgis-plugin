@@ -25,6 +25,7 @@ from .features.codelist_widget import UmeMapCodeListWidgetFactory, FieldLinkerRe
 from .features.edit_refresh import CommitRefresher
 from .features.overlap_viewer import OverlapWatcher
 from .features.overlap_viewer.icons import material_icon
+from .features.overlap_viewer.overlap_layer import StaleLayerCleaner
 from .features.value_map_display import StoredValueDisplay, StoredValueMapWidgetFactory, WIDGET_TYPE
 from .ui import UmeMapDialog
 
@@ -89,6 +90,7 @@ class UmeMap:
 
         # Show where a refused save overlaps objects in related layers
         self._overlap_watcher = OverlapWatcher(iface, self.style_service.is_umemap_layer, self.tr)
+        self._stale_overlap_layers = StaleLayerCleaner()
 
         # Layer browser dock and UmeMap toolbar (created in initGui)
         self.browser_dock = None
@@ -111,6 +113,7 @@ class UmeMap:
         QgsProject.instance().writeMapLayer.connect(self._stored_value_display.on_write_map_layer)
         self._commit_refresher.register_existing_layers()
         self._overlap_watcher.register_existing_layers()
+        self._stale_overlap_layers.start()
         self._stored_value_display.register_existing_layers()
 
     def _on_style_updated(self, layer):
@@ -336,6 +339,7 @@ class UmeMap:
         self._field_linker_registry.unregister_all()
         self._commit_refresher.unregister_all()
         self._overlap_watcher.unregister_all()
+        self._stale_overlap_layers.stop()
         self._stored_value_display.restore_all()
 
         # Disconnect signals

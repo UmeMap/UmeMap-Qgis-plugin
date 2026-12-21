@@ -18,6 +18,8 @@ from .overlap_model import (
 
 FILL_COLOR = "255,0,0,90"
 LINE_COLOR = "255,0,0,255"
+# Custom property that marks the layer as the plugin's overlap layer, also after the project has been saved
+LAYER_MARKER = "umemap_overlap_layer"
 FIELDS = "field=layerTitle:string&field=overlappingFeatureId:string&field=area:double&field=typeName:string"
 
 
@@ -106,6 +108,7 @@ class OverlapLayer:
         layer.setCrs(crs)
         # Stops QGIS from asking about unsaved temporary layers when the project is closed
         layer.setCustomProperty("skipMemoryLayersCheck", 1)
+        layer.setCustomProperty(LAYER_MARKER, 1)
         try:
             layer.setReadOnly(True)
         except Exception as error:  # nosec B110 - an older QGIS; the layer is only edited by the plugin
@@ -134,6 +137,46 @@ class OverlapLayer:
                 [overlap.layer_title, overlap.overlapping_feature_id, overlap.area, overlap.type_name])
             features.append(feature)
         return features
+
+
+def remove_marked_layers() -> int:
+    """
+    Remove every overlap layer from the project, for instance one that was saved with the project.
+
+    :return: Number of layers removed
+    """
+    project = QgsProject.instance()
+    stale = [layer.id() for layer in project.mapLayers().values() if layer.customProperty(LAYER_MARKER) is not None]
+    for layer_id in stale:
+        project.removeMapLayer(layer_id)
+    return len(stale)
+
+
+class StaleLayerCleaner:
+    """Removes overlap layers that were saved with a project, now and each time a project has been read."""
+
+    def __init__(self):
+        self._connected = False
+
+    def start(self) -> None:
+        """Remove stale layers from the open project and from every project read from now on."""
+        remove_marked_layers()
+        if not self._connected:
+            QgsProject.instance().readProject.connect(self._on_project_read)
+            self._connected = True
+
+    def stop(self) -> None:
+        """Stop listening for projects being read."""
+        if not self._connected:
+            return
+        self._connected = False
+        try:
+            QgsProject.instance().readProject.disconnect(self._on_project_read)
+        except (TypeError, RuntimeError):  # nosec B110 - the project is already gone
+            pass
+
+    def _on_project_read(self, _document) -> None:
+        remove_marked_layers()
 
 
 def _build_symbol() -> QgsFillSymbol:

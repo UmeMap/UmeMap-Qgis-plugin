@@ -1,0 +1,60 @@
+# Kör testerna för överlappsvisningen på varje pull request och på main.
+#
+# - modelltester: ren Python utan QGIS (test_overlap_model)
+# - qgis-tester: alla test_overlap*.py i en QGIS-container (headless), inklusive
+#   test_overlap_trim och test_overlap_layer som kräver QGIS
+
+name: Tester
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  modelltester:
+    name: Modelltester (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+
+      - name: Kör modelltesterna utan QGIS
+        working-directory: src/UmeMap
+        run: |
+          if python -c "import qgis" 2>/dev/null; then
+            echo "::error::QGIS ska inte finnas i det här jobbet"
+            exit 1
+          fi
+          python -m unittest -v test.test_overlap_model
+
+  qgis-tester:
+    name: Överlappstester (QGIS)
+    runs-on: ubuntu-latest
+    container:
+      image: qgis/qgis:release-3_22
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Kontrollera att QGIS går att importera
+        # test_overlap_trim hoppar annars över sig själv utan att något syns
+        run: python3 -c "from qgis.core import Qgis, QgsApplication; print(Qgis.QGIS_VERSION)"
+
+      # Only test_overlap*.py runs: the other tests in the folder come from the plugin template and
+      # already fail to import on their own (relative imports), which is unrelated to the overlap code
+      - name: Kör överlappstesterna
+        working-directory: src
+        run: python3 -m unittest discover -v -s UmeMap/test -t . -p "test_overlap*.py"

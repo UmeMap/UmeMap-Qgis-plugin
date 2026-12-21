@@ -15,7 +15,7 @@ except ImportError:  # pragma: no cover - QGIS is not installed
 
 if QgsApplication is not None:
     from UmeMap.features.overlap_viewer import overlap_model as model
-    from UmeMap.features.overlap_viewer.overlap_clip_neighbours import clip_neighbours
+    from UmeMap.features.overlap_viewer.overlap_clip_neighbours import _still_overlaps, clip_neighbours
     from UmeMap.features.overlap_viewer.overlap_trim import area_meter_for, cut_geometry, preview_parts, trim_overlaps
 
 _APP = None
@@ -268,6 +268,102 @@ class NeighbourTests(unittest.TestCase):
         self.assertTrue(self.layer.commitChanges())
         feature = next(self.layer.getFeatures())
         self.assertEqual(part_count(feature.geometry()), 2)
+
+
+def _box(min_x: float, min_y: float, max_x: float, max_y: float) -> str:
+    return f"POLYGON(({min_x} {min_y}, {max_x} {min_y}, {max_x} {max_y}, {min_x} {max_y}, {min_x} {min_y}))"
+
+
+def _geojson_box(min_x: float, min_y: float, max_x: float, max_y: float) -> dict:
+    return {"type": "Polygon",
+            "coordinates": [[[min_x, min_y], [max_x, min_y], [max_x, max_y], [min_x, max_y], [min_x, min_y]]]}
+
+
+@unittest.skipIf(QgsApplication is None, "QGIS is not installed")
+class StillOverlapsTests(unittest.TestCase):
+    """The local check agrees with the server: the inside of the areas meets, after both are shrunk by 5 mm."""
+
+    def setUp(self):
+        self.meter = area_meter_for(make_layer("meter"))
+        self.shrink = model.shrink_distance(False)
+        self.own = QgsGeometry.fromWkt(_box(0, 0, 10, 10))
+
+    def _judge(self, other: str):
+        return _still_overlaps(self.own, QgsGeometry.fromWkt(other), self.meter, self.shrink)
+
+    def test_an_area_that_crosses_the_other_overlaps(self):
+        self.assertTrue(self._judge(_box(5, 5, 15, 15)))
+
+    def test_an_area_inside_the_other_overlaps(self):
+        self.assertTrue(self._judge(_box(-5, -5, 15, 15)))
+
+    def test_an_area_that_covers_the_other_overlaps(self):
+        self.assertTrue(self._judge(_box(2, 2, 4, 4)))
+
+    def test_a_copy_overlaps(self):
+        self.assertTrue(self._judge(_box(0, 0, 10, 10)))
+
+    def test_a_shared_edge_is_not_an_overlap(self):
+        self.assertFalse(self._judge(_box(10, 0, 20, 10)))
+
+    def test_an_area_apart_is_not_an_overlap(self):
+        self.assertFalse(self._judge(_box(20, 20, 30, 30)))
+
+    def test_an_overlap_under_one_centimetre_is_not_an_overlap(self):
+        self.assertFalse(self._judge(_box(9.995, 0, 20, 10)))
+
+
+@unittest.skipIf(QgsApplication is None, "QGIS is not installed")
+class InsideAndCopyTests(unittest.TestCase):
+    """What clipping does when the overlap is the whole of one of the areas."""
+
+    def setUp(self):
+        self.layer = make_layer("own")
+        self.layer.startEditing()
+
+    def tearDown(self):
+        self.layer.rollBack()
+
+    @staticmethod
+    def _cover(geometry: dict) -> "model.Overlap":
+        return model.Overlap(key="guid-1", layer_code="x", layer_title="X", type_name="x",
+                             overlapping_feature_id="guid-n", area=1000.0, geometry=geometry)
+
+    def _trim(self):
+        fid = next(self.layer.getFeatures()).id()
+        self.layer.changeGeometry(fid, QgsGeometry.fromWkt(WHOLE))
+        return fid, trim_overlaps(self.layer, [model.TrimTarget("guid-1", fid, [self._overlap])], "cut")
+
+    def test_an_area_inside_the_other_becomes_empty_and_is_left_as_it_is(self):
+        self._overlap = self._cover(_geojson_box(-10, -10, 110, 20))
+        fid, report = self._trim()
+        self.assertEqual(report.empty, ["guid-1"])
+        self.assertEqual(report.trimmed, [])
+        self.assertTrue(self.layer.getFeature(fid).geometry().equals(QgsGeometry.fromWkt(WHOLE)))
+
+    def test_a_copy_becomes_empty_and_is_left_as_it_is(self):
+        self._overlap = self._cover(_geojson_box(0, 0, 100, 10))
+        fid, report = self._trim()
+        self.assertEqual(report.empty, ["guid-1"])
+        self.assertTrue(self.layer.getFeature(fid).geometry().equals(QgsGeometry.fromWkt(WHOLE)))
+
+    def test_an_area_that_covers_the_other_gets_a_hole(self):
+        self._overlap = self._cover(_geojson_box(40, 2, 60, 8))
+        fid, report = self._trim()
+        self.assertEqual(report.trimmed, ["guid-1"])
+        geometry = self.layer.getFeature(fid).geometry()
+        self.assertAlmostEqual(geometry.area(), 1000.0 - 120.0)
+
+    def test_a_neighbour_inside_the_edited_area_becomes_empty_and_is_left_as_it_is(self):
+        self.layer.rollBack()
+        neighbour = make_layer("neighbour", wkt=_box(40, 2, 60, 8))
+        overlaps = [overlap("mine")]
+        overlaps[0].overlapping_feature_id = "guid-1"
+        report = clip_neighbours(neighbour, "Grannen", overlaps, lambda key: QgsGeometry.fromWkt(WHOLE),
+                                 neighbour.crs(), "clip", False)
+        self.assertEqual((report.clipped, report.empty, report.failed), (0, 1, 0))
+        self.assertTrue(next(neighbour.getFeatures()).geometry().equals(QgsGeometry.fromWkt(_box(40, 2, 60, 8))))
+        self.layer.startEditing()
 
 
 if __name__ == "__main__":

@@ -35,16 +35,17 @@ from qgis.PyQt.QtWidgets import QAction, QApplication
 from ...core.wfs_utils import parse_wfs_data_source
 from ...ui.utils import log
 from .affected_layers_dialog import AffectedLayersDialog
-from .overlap_client import OverlapRequest, start_overlap_request
+from .overlap_client import OverlapRequestGroup, start_overlap_request
 from .overlap_clip_neighbours import NeighbourReport, clip_neighbours, drop_clipped_overlaps
 from .overlap_layer import OverlapLayer
 from .overlap_model import (
-    SPLIT_OWN, Backoff, NeighbourStep, Overlap, OverlapStore, PendingEdits, RequestSequence, SeenResults, SnapshotEntry,
-    SplitItem, affected_layers, apply_part_sources, build_plan, filter_objects, host_of, merge_entries, plan_trim,
+    FAILURE_AUTH, FAILURE_PAUSE, MAX_FAILED_ROUNDS, SPLIT_OWN, Backoff, NeighbourStep, Overlap, OverlapFailure,
+    OverlapStore, PendingEdits, RequestSequence, SeenResults, SnapshotEntry, SplitItem, affected_layers,
+    apply_part_sources, build_plan, filter_objects, host_of, merge_entries, plan_trim,
 )
 from .overlap_trim import TrimReport, preview_parts, trim_overlaps
 from .project_layers import find_wfs_layer, project_wfs_layers
-from .snapshot import build_entries, unsaved_fids
+from .snapshot import build_entries, deleted_fids, deleted_object_ids, unsaved_fids
 
 DEBOUNCE_MILLISECONDS = 400
 
@@ -56,8 +57,11 @@ class _WatchedLayer:
     pending: PendingEdits = field(default_factory=PendingEdits)
     timer: Optional[QTimer] = None
     committing: bool = False
-    request: Optional[OverlapRequest] = None
+    request: Optional[OverlapRequestGroup] = None
     in_flight: List[SnapshotEntry] = field(default_factory=list)
+    deleted_known: Dict[int, str] = field(default_factory=dict)  # deleted feature id to primary key
+    deleted_sent: Set[int] = field(default_factory=set)  # deleted feature ids the latest request was built with
+    failed_rounds: int = 0  # checks in a row that were paused, until one gets an answer
 
 
 class OverlapWatcher:
@@ -89,6 +93,8 @@ class OverlapWatcher:
         self._part_sources: Dict[str, Dict[int, str]] = {}
         # Edited layers whose answers had overlaps left out because a neighbour layer was clipped
         self._filtered: Set[str] = set()
+        # Reasons (HTTP status) the user was told about, until the next answer that works
+        self._notified: Set[int] = set()
 
     def register_existing_layers(self) -> None:
         """Watch the layers that are already in the project."""
@@ -142,7 +148,7 @@ class OverlapWatcher:
                 pass
         self._clipped.pop(layer_id, None)
         self._part_sources.pop(layer_id, None)
-        self._forget_layer(layer_id)
+        self._forget_layer(layer_id, switch_view=False)
 
     def unregister_all(self) -> None:
         """Stop watching all layers and remove the overlap layer and the dialog."""
@@ -209,6 +215,7 @@ class OverlapWatcher:
         if watched is None:
             return
         self._drop_removed(layer_id)
+        self._recheck_after_deletion(layer_id)
         if not watched.pending.is_empty():
             # Leave the call stack of endEditCommand before the check starts
             watched.timer.start(0)
@@ -220,6 +227,7 @@ class OverlapWatcher:
         # After a refused save the flag would otherwise stay set; the user is editing again
         watched.committing = False
         self._drop_removed(layer_id)
+        self._recheck_after_deletion(layer_id)
         self._recheck_filtered(layer_id)
 
     def _on_commit_starting(self, layer_id: str) -> None:
@@ -236,7 +244,9 @@ class OverlapWatcher:
         watched = self._watched.get(layer_id)
         if watched is not None:
             watched.committing = False
-        self._forget_layer(layer_id)
+            watched.deleted_known.clear()
+            watched.deleted_sent.clear()
+        self._forget_layer(layer_id, switch_view=True)
 
     def _on_editing_stopped(self, layer_id: str) -> None:
         watched = self._watched.get(layer_id)
@@ -244,12 +254,31 @@ class OverlapWatcher:
             watched.committing = False
             watched.timer.stop()
             watched.pending.take()
+            watched.deleted_known.clear()
+            watched.deleted_sent.clear()
             self._cancel_request(layer_id, watched)
         self._sequence.invalidate(layer_id)
         self._clipped.pop(layer_id, None)
         self._part_sources.pop(layer_id, None)
-        self._forget_layer(layer_id)
+        self._forget_layer(layer_id, switch_view=True)
         self._recheck_filtered(layer_id)
+
+    def _recheck_after_deletion(self, layer_id: str) -> None:
+        """
+        Check the edited objects again when objects were deleted or a deletion was undone.
+
+        The server leaves deleted objects out of the check, so earlier answers are out of date then.
+        """
+        watched = self._watched.get(layer_id)
+        layer = QgsProject.instance().mapLayer(layer_id)
+        if (watched is None or watched.committing or layer_id in self._suppressed
+                or not isinstance(layer, QgsVectorLayer)):
+            return
+        deleted = deleted_fids(layer)
+        if deleted == watched.deleted_sent:
+            return
+        in_flight = [entry.fid for entry in watched.in_flight if entry.fid is not None]
+        self._recheck(layer_id, self._store.fids(layer_id) + in_flight)
 
     def _recheck_filtered(self, changed_layer_id: str) -> None:
         """
@@ -263,13 +292,20 @@ class OverlapWatcher:
             if edited_id != changed_layer_id:
                 self._recheck(edited_id, self._store.fids(edited_id))
 
-    def _forget_layer(self, layer_id: str) -> None:
-        """Forget the overlaps of a layer and take down the marking and dialog if they show them."""
+    def _forget_layer(self, layer_id: str, switch_view: bool) -> None:
+        """
+        Forget the overlaps of a layer and take down the marking and dialog if they show them.
+
+        :param switch_view: Show another layer that has overlaps instead; False when the layer or the project goes away
+        """
         self._filtered.discard(layer_id)
         self._store.clear(layer_id)
         self._seen.forget(layer_id)
         if self._view_layer_id == layer_id:
-            self._close_view()
+            if switch_view:
+                self._show_other_or_close()
+            else:
+                self._close_view()
 
     def _cancel_request(self, layer_id: str, watched: _WatchedLayer) -> None:
         if watched.request is not None:
@@ -291,6 +327,18 @@ class OverlapWatcher:
         if watched is None or not isinstance(layer, QgsVectorLayer) or not layer.isEditable():
             return
 
+        wfs_url, type_name = parse_wfs_data_source(layer)
+        if not wfs_url or not type_name or not self._is_polygon_umemap_layer(layer):
+            watched.pending.take()
+            return
+
+        # While requests are paused the edits stay collected; the timer runs the check again when the pause ends
+        host = host_of(wfs_url)
+        paused_for = self._backoff.remaining(host, time.monotonic())
+        if paused_for > 0 and not watched.pending.is_empty():
+            watched.timer.start(int(paused_for * 1000) + 50)
+            return
+
         added, changed = watched.pending.take()
         alive = unsaved_fids(layer)
         sources = self._part_sources.get(layer_id)
@@ -298,12 +346,7 @@ class OverlapWatcher:
             self._part_sources[layer_id] = {fid: key for fid, key in sources.items() if fid in alive}
         added = [fid for fid in added if fid in alive]
         changed = [fid for fid in changed if fid in alive]
-        wfs_url, type_name = parse_wfs_data_source(layer)
-        if not (added or changed) or not wfs_url or not type_name or not self._is_polygon_umemap_layer(layer):
-            return
-
-        host = host_of(wfs_url)
-        if self._backoff.blocked(host, time.monotonic()):
+        if not (added or changed):
             return
 
         entries = apply_part_sources(build_entries(layer, added, changed), self._part_sources.get(layer_id, {}))
@@ -316,12 +359,14 @@ class OverlapWatcher:
 
         token = self._sequence.next(layer_id)
         watched.in_flight = entries
+        watched.deleted_sent = deleted_fids(layer)
         watched.request = start_overlap_request(
             layer, wfs_url, type_name, entries,
-            lambda overlaps, reason: self._on_response(layer_id, token, host, entries, overlaps, reason))
+            lambda overlaps, failure: self._on_response(layer_id, token, host, entries, overlaps, failure),
+            deleted_object_ids(layer, watched.deleted_known))
 
     def _on_response(self, layer_id: str, token: int, host: str, entries: List[SnapshotEntry],
-                     overlaps: List[Overlap], reason: str) -> None:
+                     overlaps: List[Overlap], failure: Optional[OverlapFailure]) -> None:
         if not self._sequence.is_current(layer_id, token):
             return
 
@@ -332,12 +377,12 @@ class OverlapWatcher:
         watched.request = None
         watched.in_flight = []
 
-        if reason:
-            if self._backoff.record_failure(host, time.monotonic()):
-                log(f"Overlaps for '{layer.name()}' could not be fetched: {reason}. "
-                    f"No new requests to {host} for a while.", Qgis.MessageLevel.Info)
+        if failure is not None:
+            self._on_failure(layer, host, entries, failure)
             return
         self._backoff.record_success(host)
+        self._notified.clear()
+        watched.failed_rounds = 0
 
         # The server still sees the saved neighbour areas; leave out the overlaps that clipping has resolved
         fids = {entry.key: entry.fid for entry in entries}
@@ -353,6 +398,50 @@ class OverlapWatcher:
         self._store.retain(layer_id, unsaved_fids(layer))
         self._update_view(layer)
 
+    def _on_failure(self, layer: QgsVectorLayer, host: str, entries: List[SnapshotEntry],
+                    failure: OverlapFailure) -> None:
+        """
+        Handle a request that gave no answer.
+
+        A network error, a timeout or a server error pauses the requests to the host, and the objects are checked
+        again when the pause ends, up to MAX_FAILED_ROUNDS times in a row. A refusal is not repeated by itself:
+        the objects are checked at the next edit.
+        """
+        layer_id = layer.id()
+        watched = self._watched.get(layer_id)
+        if watched is not None:
+            watched.deleted_sent = set()
+        kind = failure.kind
+        if kind == FAILURE_PAUSE:
+            if self._backoff.record_failure(host, time.monotonic()):
+                log(f"Overlaps for '{layer.name()}' could not be fetched: {failure.reason}. "
+                    f"No new requests to {host} for a while.", Qgis.MessageLevel.Info)
+            if watched is not None:
+                watched.failed_rounds += 1
+                if watched.failed_rounds == MAX_FAILED_ROUNDS:
+                    log(f"Overlaps for '{layer.name()}' could not be fetched {MAX_FAILED_ROUNDS} times in a row. "
+                        "They are checked again at the next edit.", Qgis.MessageLevel.Warning)
+            if watched is None or watched.failed_rounds < MAX_FAILED_ROUNDS:
+                self._recheck(layer_id, [entry.fid for entry in entries if entry.fid is not None])
+        elif kind == FAILURE_AUTH:
+            self._notify_not_allowed(failure)
+        else:
+            detail = f": {failure.server_message}" if failure.server_message else ""
+            log(f"GetOverlaps for '{layer.name()}' was refused ({failure.reason}){detail}", Qgis.MessageLevel.Warning)
+
+    def _notify_not_allowed(self, failure: OverlapFailure) -> None:
+        """Tell the user once per reason that the server did not allow the check."""
+        if failure.status in self._notified:
+            return
+        self._notified.add(failure.status)
+        if failure.status == 401:
+            text = self._tr("The server did not accept your login, so overlaps can't be checked.")
+        else:
+            text = self._tr("You do not have permission to check overlaps, so they can't be shown.")
+        if failure.server_message:
+            text = f"{text} ({failure.server_message})"
+        self._iface.messageBar().pushMessage(self._tr("Overlaps"), text, level=Qgis.MessageLevel.Warning, duration=10)
+
     @staticmethod
     def _edited_geometry(layer: QgsVectorLayer, fid: Optional[int]):
         """The current geometry of an edited feature, None if it is not known."""
@@ -366,7 +455,7 @@ class OverlapWatcher:
         if not overlaps:
             self._seen.forget(layer_id)
             if self._view_layer_id == layer_id:
-                self._close_view(keep_warning=True)
+                self._show_other_or_close(keep_warning=True)
             return
         switched = self._view_layer_id != layer_id
         self._view_layer_id = layer_id
@@ -377,6 +466,15 @@ class OverlapWatcher:
         if self._seen.is_new(layer_id, overlaps) or switched:
             self._overlap_layer.zoom_if_out_of_view()
             self._show_dialog(layer, overlaps)
+
+    def _show_other_or_close(self, keep_warning: bool = False) -> None:
+        """Show another edited layer that has overlaps, or take the view down if there is none."""
+        for other_id in self._store.layer_ids_with_overlaps():
+            other = QgsProject.instance().mapLayer(other_id)
+            if other_id != self._view_layer_id and isinstance(other, QgsVectorLayer):
+                self._update_view(other)
+                return
+        self._close_view(keep_warning)
 
     def _is_polygon_umemap_layer(self, layer: QgsVectorLayer) -> bool:
         polygon = getattr(Qgis, "GeometryType", None)
@@ -436,8 +534,8 @@ class OverlapWatcher:
         wfs_url, type_name = parse_wfs_data_source(layer)
         overlaps = self._store.overlaps(layer_id)
         objects = self._store.objects(layer_id)
-        plan = build_plan(affected_layers(overlaps, project_wfs_layers(), wfs_url or ""), choices, overlaps,
-                          type_name or "")
+        layers = affected_layers(overlaps, project_wfs_layers(), wfs_url or "", self._tr("Unknown layer"))
+        plan = build_plan(layers, choices, overlaps, type_name or "")
 
         items: List[SplitItem] = []
         for kind, payload in plan.steps():
@@ -495,8 +593,8 @@ class OverlapWatcher:
         wfs_url, type_name = parse_wfs_data_source(layer)
         overlaps = self._store.overlaps(layer_id)
         objects = self._store.objects(layer_id)
-        plan = build_plan(affected_layers(overlaps, project_wfs_layers(), wfs_url or ""), choices, overlaps,
-                          type_name or "")
+        layers = affected_layers(overlaps, project_wfs_layers(), wfs_url or "", self._tr("Unknown layer"))
+        plan = build_plan(layers, choices, overlaps, type_name or "")
         key_fids = {key: fid for key, fid, _ in objects}
 
         problems: List[str] = []
@@ -508,6 +606,9 @@ class OverlapWatcher:
                 problems.extend(self._clip_own_area(layer, payload, objects, parts))
 
         self._recheck(layer_id, [fid for fid in key_fids.values() if fid is not None])
+        if problems and self._dialog is not None:
+            # Shown before the view is updated, which keeps the dialog open to show them if nothing overlaps any more
+            self._dialog.show_problems(problems)
         self._update_view(layer)
         return problems
 
@@ -519,9 +620,8 @@ class OverlapWatcher:
         report = trim_overlaps(layer, targets, self._tr("Clip my area"), skipped, part_choices)
         if report.part_sources:
             self._part_sources.setdefault(layer_id, {}).update(report.part_sources)
-        for target in targets:
-            if target.key in report.trimmed:
-                self._store.update(layer_id, [(target.key, target.fid)], [])
+        self._store.remove_overlaps(layer_id, [target.key for target in targets if target.key in report.trimmed],
+                                    identities)
         return self._own_problems(report)
 
     def _own_problems(self, report: TrimReport) -> List[str]:
@@ -535,7 +635,7 @@ class OverlapWatcher:
     def _clip_neighbour_layer(self, layer: QgsVectorLayer, step: NeighbourStep, key_fids: Dict[str, Optional[int]],
                               allow_split: bool = False, clipped_titles: Optional[List[str]] = None) -> List[str]:
         """Cut the edited areas off the overlapped objects in a neighbour layer; the layer is not saved."""
-        neighbour = find_wfs_layer(parse_wfs_data_source(layer)[0] or "", step.type_name, layer.id())
+        neighbour = find_wfs_layer(parse_wfs_data_source(layer)[0] or "", step.type_name, layer.id(), step.type_names)
 
         def edited_geometry(key: str):
             return self._edited_geometry(layer, key_fids.get(key))

@@ -9,7 +9,7 @@ WFS provider exposes as a field. See overlap_model.FEATURE_ID_FIELDS.
 import json
 from typing import Dict, Iterable, List, Optional, Set
 
-from qgis.core import Qgis, QgsFeature, QgsGeometry, QgsVectorLayer
+from qgis.core import Qgis, QgsFeature, QgsFeatureRequest, QgsGeometry, QgsVectorLayer
 
 from ...ui.utils import log
 from .overlap_model import SnapshotEntry, read_feature_id
@@ -56,6 +56,34 @@ def unsaved_fids(layer: QgsVectorLayer) -> Set[int]:
     if buffer is None:
         return set()
     return set(buffer.addedFeatures()) | set(buffer.changedGeometries())
+
+
+def deleted_fids(layer: QgsVectorLayer) -> Set[int]:
+    """Ids of the saved features that are deleted in the edit buffer."""
+    buffer = layer.editBuffer()
+    return set(buffer.deletedFeatureIds()) if buffer is not None else set()
+
+
+def deleted_object_ids(layer: QgsVectorLayer, known: Dict[int, str]) -> List[str]:
+    """
+    The primary keys of the objects deleted in the edit buffer.
+
+    The attributes of a deleted feature are read from the data provider, once per feature: the ids
+    read are kept in known, which the caller empties when the edit buffer is. A feature that can't be
+    read is not kept, so it is read again at the next check.
+
+    :param layer: The edited layer
+    :param known: Feature id to primary key of the deleted features read so far
+    :return: Primary keys, sorted
+    """
+    fids = deleted_fids(layer)
+    missing = fids - set(known)
+    if missing:
+        for feature in layer.dataProvider().getFeatures(QgsFeatureRequest().setFilterFids(list(missing))):
+            object_id = read_feature_id({field.name(): feature[field.name()] for field in feature.fields()})
+            if object_id is not None:
+                known[feature.id()] = object_id
+    return sorted({known[fid] for fid in fids if fid in known})
 
 
 def is_saved_object(layer: QgsVectorLayer, fid: int) -> bool:
