@@ -23,12 +23,11 @@ jobs:
   modelltester:
     name: Modelltester (Python)
     runs-on: ubuntu-latest
+    # Python 3.9 matches QGIS 3.22; setup-python has no 3.9 build for the newest runner image
+    container:
+      image: python:3.9-slim
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.9"
 
       - name: Kör modelltesterna utan QGIS
         working-directory: src/UmeMap
