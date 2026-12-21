@@ -10,7 +10,7 @@ import os.path
 
 from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, Qt, QTimer
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import QAction, QToolBar
+from qgis.PyQt.QtWidgets import QAction, QMenu, QToolBar, QToolButton
 from qgis.core import QgsApplication, QgsProject
 from qgis.gui import QgsDockWidget, QgsGui
 
@@ -214,6 +214,31 @@ class UmeMap:
         if self.browser_dock:
             self.browser_dock.setVisible(checked)
 
+    def _create_update_button(self):
+        """
+        Create the toolbar button that updates styles on a click and offers attribute settings in its menu.
+
+        :returns: The button, parented to the toolbar.
+        :rtype: QToolButton
+        """
+        update_styles = self.style_actions.update_all_action
+        button = QToolButton(self.toolbar)
+        button.setIcon(update_styles.icon())
+        button.setText(self.tr('Update'))
+        button.setToolTip(update_styles.text())
+        button.setAutoRaise(True)
+        button.setIconSize(self.toolbar.iconSize())
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.toolbar.iconSizeChanged.connect(button.setIconSize)
+
+        menu = QMenu(button)
+        menu.addAction(update_styles)
+        menu.addAction(self.style_actions.update_all_attributes_action)
+        button.setMenu(menu)
+        button.clicked.connect(update_styles.trigger)
+        return button
+
     def initGui(self):
         """Create the menu entries and toolbar icons inside the QGIS GUI."""
         # Clean up any stale artifacts from a previous plugin installation
@@ -258,11 +283,15 @@ class UmeMap:
             status_tip=self.tr('Show the overlap dialog'),
         )
         self._overlap_watcher.set_availability_callback(overlap_action.setEnabled)
+        overlap_button = self.toolbar.widgetForAction(overlap_action)
+        if overlap_button:
+            overlap_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
 
         # Update styles / attribute settings on all UmeMap layers
+        self.toolbar.addSeparator()
+        self.toolbar.addWidget(self._create_update_button())
         for update_all_action in (self.style_actions.update_all_action,
                                   self.style_actions.update_all_attributes_action):
-            self.toolbar.addAction(update_all_action)
             self.iface.addPluginToWebMenu(self.menu, update_all_action)
 
         # Deferred loading of saved sources (after event loop starts)

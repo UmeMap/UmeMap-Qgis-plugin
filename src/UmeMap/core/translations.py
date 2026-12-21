@@ -34,6 +34,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
 
         # Update style
         "Update Style From UmeMap": "Uppdatera stil från UmeMap",
+        "Update": "Uppdatera",
         "Update Styles On All UmeMap Layers": "Uppdatera stil på alla UmeMap-lager",
         "Update style": "Uppdatera stil",
         "Update style - Error": "Uppdatera stil - Fel",
