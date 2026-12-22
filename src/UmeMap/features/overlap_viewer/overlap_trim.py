@@ -31,10 +31,12 @@ from .snapshot import is_saved_object
 MITRE_LIMIT = 1000.0
 
 # Distances (m) used when narrow strips are taken off: noise between the opening and the object, how close to the
-# cut a strip must be, the smallest strip area (m2), and the distance within which two nodes count as one
+# cut a strip must be, the smallest strip area (m2), the shortest outline (m) of a hairline strip without area, and the
+# distance within which two nodes count as one
 NOISE_DISTANCE = 1e-8
 NEAR_CUT_DISTANCE = 0.02
 MIN_STRIP_AREA = 1e-7
+MIN_HAIRLINE_LENGTH = 0.002
 DUPLICATE_NODE_DISTANCE = 5e-6
 
 
@@ -265,8 +267,10 @@ def _without_thin_arms_near_origin(geometry: QgsGeometry, cut: QgsGeometry, dist
     if removed.isNull() or removed.isEmpty():
         return None
     near = cut.buffer(NEAR_CUT_DISTANCE * scale, 4)
+    # A cut along an edge of the object can leave a hairline with almost no area but a long outline
     strips = [strip for strip in removed.asGeometryCollection()
-              if strip.area() > MIN_STRIP_AREA * scale * scale and strip.intersects(near)]
+              if (strip.area() > MIN_STRIP_AREA * scale * scale or strip.length() > MIN_HAIRLINE_LENGTH * scale)
+              and strip.intersects(near)]
     if not strips:
         return None
     result = geometry.difference(QgsGeometry.unaryUnion(strips).buffer(10 * noise, 4))
