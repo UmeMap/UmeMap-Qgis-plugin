@@ -120,6 +120,7 @@ class SnapshotEntry:
     feature_id: Optional[str]
     geometry: Dict[str, Any]
     fid: Optional[int] = None  # QGIS feature id in the edit buffer, not sent to the server
+    is_new: bool = False  # True if the object is added in the edit buffer, even if it has the id of its source
 
 
 @dataclass
@@ -135,6 +136,12 @@ class Overlap:
     writable: bool = False  # the user may change the objects of the overlapped layer
     type_names: List[str] = field(default_factory=list)  # all layers on the table the user may read
     repository_layer_code: Optional[str] = None  # code of the table, None if the server does not say
+    writable_type_names: Optional[List[str]] = None  # layers the user may change, None if the server does not say
+
+    @property
+    def clip_type_names(self) -> List[str]:
+        """The type names of the layers in which the objects of this overlap can be clipped."""
+        return clip_type_names(self.writable, self.writable_type_names, self.type_names, self.type_name)
 
 
 @dataclass
@@ -147,6 +154,7 @@ class AffectedLayer:
     in_map: bool = False
     writable: bool = False  # the user may change the objects of the layer
     type_names: List[str] = field(default_factory=list)  # every layer on the table the user may read
+    writable_type_names: Optional[List[str]] = None  # layers the user may change, None if not known
     has_shape: bool = True  # False if the server sent no shape of the overlaps, i.e. the user may not read the layer
     unknown: bool = False  # True if the server named the layer neither by type name nor by title
 
@@ -156,9 +164,20 @@ class AffectedLayer:
         return layer_identity(self.type_name, "" if self.unknown else self.title)
 
     @property
+    def clip_type_names(self) -> List[str]:
+        """The type names of the layers in which the areas can be clipped, empty if the user may change none."""
+        return clip_type_names(self.writable, self.writable_type_names, self.type_names, self.type_name)
+
+    @property
+    def add_type_name(self) -> str:
+        """The type name of the layer to add to the map: the first one the user may change, else the named one."""
+        names = self.clip_type_names if self.writable else []
+        return names[0] if names else self.type_name
+
+    @property
     def addable(self) -> bool:
         """True if the layer can be added to the map: the server named it and it is not there yet."""
-        return bool(self.type_name) and not self.in_map
+        return bool(self.add_type_name) and not self.in_map
 
 
 @dataclass
@@ -760,7 +779,7 @@ def build_request_body(entries: Iterable[SnapshotEntry], deleted_feature_ids: It
     :return: UTF-8 encoded JSON
     """
     features = [
-        {"key": entry.key, "featureId": entry.feature_id, "geometry": entry.geometry}
+        {"key": entry.key, "featureId": entry.feature_id, "geometry": entry.geometry, "isNew": entry.is_new}
         for entry in entries
     ]
     body: Dict[str, Any] = {"features": features}
@@ -803,6 +822,9 @@ def parse_overlap_response(content: bytes) -> List[Overlap]:
             writable=properties.get("writable") is True,
             type_names=_text_list(properties.get("typeNames")),
             repository_layer_code=_text(properties.get("repositoryLayerCode")) or None,
+            writable_type_names=(
+                _text_list(properties.get("writableTypeNames"))
+                if isinstance(properties.get("writableTypeNames"), list) else None),
         ))
     return overlaps
 
@@ -837,6 +859,30 @@ def matches_type_name(type_name: Optional[str], type_names: Iterable[str], proje
     return bool(wanted) and wanted in type_name_keys(type_name, type_names)
 
 
+def clip_type_names(writable: bool, writable_type_names: Optional[List[str]], type_names: Iterable[str],
+                    type_name: Optional[str]) -> List[str]:
+    """
+    The type names of the layers the user may change.
+
+    :param writable: True if the server says the user may change the objects
+    :param writable_type_names: The layers the user may change; None from an older server
+    :param type_names: The type names of every layer on the table
+    :param type_name: The type name of the layer; used if the server gave no list of type names
+    :return: The writable type names; an older server gives the type names of the table if the user may write
+    """
+    if writable_type_names is not None:
+        return list(writable_type_names)
+    if not writable:
+        return []
+    return list(type_names) or ([type_name] if type_name else [])
+
+
+def common_type_names(first: Iterable[str], second: Iterable[str]) -> List[str]:
+    """The type names of the first list that are also in the second, in the order of the first."""
+    wanted = {normalize_type_name(name) for name in second}
+    return [name for name in first if normalize_type_name(name) in wanted]
+
+
 def layer_identity(type_name: Optional[str], title: str) -> str:
     """Key of an affected layer: its type name, or its title when the server gave no type name."""
     return normalize_type_name(type_name) or "title:" + (title or "").strip().lower()
@@ -861,7 +907,7 @@ def allowed_actions(layer: AffectedLayer, edited_type_name: str = "") -> List[st
     if not layer.has_shape:
         return [ACTION_NOTHING]
     actions = [ACTION_CLIP_MINE]
-    if layer.writable and layer.type_name and not is_edited_layer(layer, edited_type_name):
+    if layer.writable and layer.type_name and layer.clip_type_names and not is_edited_layer(layer, edited_type_name):
         actions.append(ACTION_CLIP_THEIRS)
     actions.append(ACTION_NOTHING)
     return actions
@@ -892,6 +938,7 @@ class NeighbourStep:
     type_name: str
     overlaps: List[Overlap]
     type_names: List[str] = field(default_factory=list)
+    writable_type_names: List[str] = field(default_factory=list)  # the layers the areas may be clipped in
 
 
 @dataclass
@@ -929,7 +976,7 @@ def build_plan(layers: Iterable[AffectedLayer], choices: Mapping[str, str], over
         elif action == ACTION_CLIP_THEIRS:
             plan.neighbours.append(NeighbourStep(
                 identity=layer.identity, title=layer.title, type_name=layer.type_name,
-                type_names=layer.type_names,
+                type_names=layer.type_names, writable_type_names=layer.clip_type_names,
                 overlaps=[overlap for overlap in overlaps if overlap_identity(overlap) == layer.identity]))
     return plan
 
@@ -1099,10 +1146,12 @@ def affected_layers(overlaps: Iterable[Overlap], existing_layers: Iterable[Tuple
                 in_map=bool(type_name_keys(overlap.type_name, overlap.type_names) & existing),
                 writable=overlap.writable,
                 type_names=overlap.type_names,
+                writable_type_names=overlap.clip_type_names,
                 unknown=not known_title,
             )
             accumulators[identity] = layer
         layer.writable = layer.writable and overlap.writable
+        layer.writable_type_names = common_type_names(layer.writable_type_names, overlap.clip_type_names)
         layer.has_shape = layer.has_shape and overlap.geometry is not None
         object_id = overlap.overlapping_feature_id.strip()
         if not object_id or object_id not in seen_objects.setdefault(identity, set()):
@@ -1111,6 +1160,11 @@ def affected_layers(overlaps: Iterable[Overlap], existing_layers: Iterable[Tuple
             seen_objects[identity].add(object_id)
         layer.area += overlap.area
 
+    for layer in accumulators.values():
+        layer.writable = layer.writable and bool(layer.writable_type_names)
+        if layer.writable:
+            # The areas are clipped in a layer the user may change, so that is the layer that has to be in the map
+            layer.in_map = bool(type_name_keys(layer.type_name, layer.writable_type_names) & existing)
     return sorted(accumulators.values(), key=lambda item: item.title.lower())
 
 

@@ -650,10 +650,10 @@ class AffectedLayersDialog(QDialog):
             self._added_count += 1
 
     def _add_layer(self, layer: AffectedLayer, offset: int) -> bool:
-        uri = build_wfs_layer_uri(self._wfs_url, layer.type_name, authcfg=self._authcfg or None)
+        uri = build_wfs_layer_uri(self._wfs_url, layer.add_type_name, authcfg=self._authcfg or None)
         wfs_layer = QgsVectorLayer(uri, layer.title, "WFS")
         if not wfs_layer.isValid():
-            log(f"Could not add layer '{layer.title}' ({layer.type_name}) from '{self._wfs_url}'.",
+            log(f"Could not add layer '{layer.title}' ({layer.add_type_name}) from '{self._wfs_url}'.",
                 Qgis.MessageLevel.Warning)
             return False
         add_below(wfs_layer, self._edited_layer_id, offset)

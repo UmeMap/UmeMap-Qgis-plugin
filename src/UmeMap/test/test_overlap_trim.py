@@ -180,6 +180,35 @@ class SmallPartTests(unittest.TestCase):
                                        can_hold_parts, False)
         return outcome, result
 
+    # A drawn area whose lower corner lies inside the neighbour; the cut from the server differs by 4e-10 m there
+    INSIDE = (
+        "POLYGON(("
+        "150901.90444583687349223 7080325.05007214564830065, "
+        "150905.71837376698385924 7080334.24836891796439886, "
+        "150913.79492703074356541 7080328.41530267149209976, "
+        "150910.58536009269300848 7080323.92190895788371563, "
+        "150903.87871441245079041 7080324.27232997957617044, "
+        "150901.90444583687349223 7080325.05007214564830065"
+        "))")
+    INSIDE_CUT = (
+        "POLYGON(("
+        "150901.90444583698990755 7080325.05007214564830065, "
+        "150903.87871441201423295 7080324.27232997957617044, "
+        "150910.58536009301315062 7080323.92190895788371563, "
+        "150912.19014356241677888 7080326.1686058146879077, "
+        "150905.52496450001490302 7080328.80738799925893545, "
+        "150903.72165566001785919 7080329.43275466002523899, "
+        "150901.90444583698990755 7080325.05007214564830065"
+        "))")
+
+    def test_a_hairline_along_an_edge_inside_the_neighbour_is_removed(self):
+        outcome, result = self._parts(self.INSIDE, self.INSIDE_CUT)
+        self.assertEqual(outcome, model.TRIM_OK)
+        # The left and the lower edge of the drawn area lay inside the neighbour; only the corner above is left
+        self.assertEqual(result.constGet().vertexCount(), 6)
+        self.assertGreater(result.distance(QgsGeometry.fromWkt("POINT(150901.9044 7080325.0501)")), 1)
+        self.assertAlmostEqual(result.area(), 37.107, places=3)
+
     def test_a_small_island_far_from_the_cut_stays(self):
         outcome, result = self._parts(self.ISLAND, CUT)
         self.assertEqual(outcome, model.TRIM_OK)

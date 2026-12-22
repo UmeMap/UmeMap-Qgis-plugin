@@ -38,3 +38,22 @@ def find_wfs_layer(wfs_url: str, type_name: str, exclude_layer_id: str = "",
         if matches_type_name(type_name, type_names, name) and same_service(url, wfs_url):
             return candidate
     return None
+
+
+def find_writable_wfs_layer(wfs_url: str, writable_type_names: Iterable[str],
+                            exclude_layer_id: str = "") -> Optional[QgsVectorLayer]:
+    """
+    The valid project layer of the given service that the user may change, i.e. one of the given type names.
+
+    :param wfs_url: WFS service URL
+    :param writable_type_names: Type names of the layers on the table that the user may change
+    :param exclude_layer_id: Id of a layer that is not wanted, e.g. the edited layer
+    """
+    writable_type_names = list(writable_type_names)
+    for candidate in QgsProject.instance().mapLayers().values():
+        if not isinstance(candidate, QgsVectorLayer) or candidate.id() == exclude_layer_id or not candidate.isValid():
+            continue
+        url, name = parse_wfs_data_source(candidate)
+        if same_service(url, wfs_url) and any(matches_type_name(wanted, [], name) for wanted in writable_type_names):
+            return candidate
+    return None
