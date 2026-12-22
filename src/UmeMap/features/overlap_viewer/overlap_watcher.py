@@ -44,7 +44,7 @@ from .overlap_model import (
     apply_part_sources, build_plan, filter_objects, host_of, merge_entries, plan_trim,
 )
 from .overlap_trim import TrimReport, preview_parts, trim_overlaps
-from .project_layers import find_wfs_layer, project_wfs_layers
+from .project_layers import find_writable_wfs_layer, project_wfs_layers
 from .snapshot import build_entries, deleted_fids, deleted_object_ids, unsaved_fids
 
 DEBOUNCE_MILLISECONDS = 400
@@ -635,7 +635,7 @@ class OverlapWatcher:
     def _clip_neighbour_layer(self, layer: QgsVectorLayer, step: NeighbourStep, key_fids: Dict[str, Optional[int]],
                               allow_split: bool = False, clipped_titles: Optional[List[str]] = None) -> List[str]:
         """Cut the edited areas off the overlapped objects in a neighbour layer; the layer is not saved."""
-        neighbour = find_wfs_layer(parse_wfs_data_source(layer)[0] or "", step.type_name, layer.id(), step.type_names)
+        neighbour = find_writable_wfs_layer(parse_wfs_data_source(layer)[0] or "", step.writable_type_names, layer.id())
 
         def edited_geometry(key: str):
             return self._edited_geometry(layer, key_fids.get(key))

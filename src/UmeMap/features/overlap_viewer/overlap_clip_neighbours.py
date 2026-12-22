@@ -23,11 +23,11 @@ from ...ui.utils import log
 from .overlap_defaults import geometry_default_fields, recalculate_changed_object
 from .overlap_model import (
     FEATURE_ID_FIELDS, MIN_EXTENT_SIZE, MIN_EXTENT_SIZE_DEGREES, TRIM_EMPTY, TRIM_OK, TRIM_SPLIT_INTO, Overlap,
-    drop_resolved_overlaps, geojson_to_wkt, neighbour_ids, object_can_have_parts, overlap_identity, padded_extent,
-    pick_pk_field, polygonal_geometry, read_feature_id, shrink_distance, still_overlaps,
+    common_type_names, drop_resolved_overlaps, geojson_to_wkt, neighbour_ids, object_can_have_parts, overlap_identity,
+    padded_extent, pick_pk_field, polygonal_geometry, read_feature_id, shrink_distance, still_overlaps,
 )
 from .overlap_trim import add_part_features, area_meter_for, cut_geometry, geometry_for_layer, valid_geometry
-from .project_layers import find_wfs_layer
+from .project_layers import find_wfs_layer, find_writable_wfs_layer
 from .snapshot import deleted_fids, is_saved_object
 
 MAX_ERROR_LENGTH = 300
@@ -254,10 +254,19 @@ def drop_clipped_overlaps(overlaps: List[Overlap], edited_layer: QgsVectorLayer,
 
     verdicts: Dict[int, Optional[bool]] = {}
     for group in groups.values():
-        layer = find_wfs_layer(wfs_url, group[0].type_name, edited_layer.id(), group[0].type_names)
+        layer = _find_neighbour_layer(wfs_url, group, edited_layer.id())
         if layer is not None and layer.isEditable() and layer.isModified():
             verdicts.update(_verdicts(layer, group, edited_layer, edited_geometry, clipped.get(layer.id()) or {}))
     return drop_resolved_overlaps(overlaps, lambda overlap: verdicts.get(id(overlap)))
+
+
+def _find_neighbour_layer(wfs_url: str, group: List[Overlap], edited_layer_id: str) -> Optional[QgsVectorLayer]:
+    """The layer the clipping is done in, which holds the changes to judge; else any layer on the table."""
+    writable = group[0].clip_type_names
+    for overlap in group[1:]:
+        writable = common_type_names(writable, overlap.clip_type_names)
+    layer = find_writable_wfs_layer(wfs_url, writable, edited_layer_id) if writable else None
+    return layer or find_wfs_layer(wfs_url, group[0].type_name, edited_layer_id, group[0].type_names)
 
 
 def _verdicts(layer: QgsVectorLayer, group: List[Overlap], edited_layer: QgsVectorLayer,

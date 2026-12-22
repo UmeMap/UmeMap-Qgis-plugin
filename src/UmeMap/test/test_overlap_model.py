@@ -546,6 +546,109 @@ class WritableLayerTests(unittest.TestCase):
         self.assertFalse(layers[0].writable)
 
 
+class WritableTypeNamesTests(unittest.TestCase):
+    ALL = ["UmeMap:Fast", "UmeMap:FastVariant"]
+
+    @staticmethod
+    def _overlap(feature_id="1", writable=True, type_names=None, writable_type_names=None):
+        overlap = _ov("Fast", "UmeMap:Fast", feature_id=feature_id)
+        overlap.geometry = SQUARE
+        overlap.writable = writable
+        overlap.type_names = list(type_names or [])
+        overlap.writable_type_names = writable_type_names
+        return overlap
+
+    def test_writable_type_names_are_read(self):
+        overlap = model.parse_overlap_response(_response(
+            _feature(typeNames=self.ALL, writableTypeNames=["UmeMap:FastVariant"], writable=True)))[0]
+        self.assertEqual(overlap.writable_type_names, ["UmeMap:FastVariant"])
+        self.assertEqual(overlap.clip_type_names, ["UmeMap:FastVariant"])
+
+    def test_an_empty_list_means_that_nothing_may_be_changed(self):
+        overlap = model.parse_overlap_response(_response(
+            _feature(typeNames=self.ALL, writableTypeNames=[], writable=False)))[0]
+        self.assertEqual(overlap.writable_type_names, [])
+        self.assertEqual(overlap.clip_type_names, [])
+
+    def test_a_missing_or_invalid_field_is_unknown_and_falls_back_to_writable_and_type_names(self):
+        for extra in ({}, {"writableTypeNames": None}, {"writableTypeNames": "UmeMap:Fast"}):
+            overlap = model.parse_overlap_response(_response(_feature(typeNames=self.ALL, writable=True, **extra)))[0]
+            self.assertIsNone(overlap.writable_type_names, extra)
+            self.assertEqual(overlap.clip_type_names, self.ALL, extra)
+            overlap = model.parse_overlap_response(_response(_feature(typeNames=self.ALL, writable=False, **extra)))[0]
+            self.assertEqual(overlap.clip_type_names, [], extra)
+
+    def test_the_type_name_is_the_reserve_when_an_older_server_gives_no_type_names(self):
+        overlap = model.parse_overlap_response(_response(_feature(writable=True)))[0]
+        self.assertEqual(overlap.clip_type_names, ["UmeMap:Fastigheter"])
+
+    def test_the_layer_gets_the_writable_type_names_of_its_overlaps(self):
+        layers = model.affected_layers(
+            [self._overlap(type_names=self.ALL, writable_type_names=["UmeMap:FastVariant"])], [], SERVICE)
+        self.assertTrue(layers[0].writable)
+        self.assertEqual(layers[0].writable_type_names, ["UmeMap:FastVariant"])
+
+    def test_merged_overlaps_keep_only_the_type_names_all_of_them_allow(self):
+        layers = model.affected_layers([
+            self._overlap("1", type_names=self.ALL, writable_type_names=self.ALL),
+            self._overlap("2", type_names=self.ALL, writable_type_names=["umemap:fastvariant"]),
+        ], [], SERVICE)
+        self.assertEqual(layers[0].writable_type_names, self.ALL[1:])
+        self.assertTrue(layers[0].writable)
+
+    def test_the_layer_is_not_writable_when_the_overlaps_share_no_writable_type_name(self):
+        layers = model.affected_layers([
+            self._overlap("1", type_names=self.ALL, writable_type_names=["UmeMap:Fast"]),
+            self._overlap("2", type_names=self.ALL, writable_type_names=["UmeMap:FastVariant"]),
+        ], [], SERVICE)
+        self.assertEqual(layers[0].writable_type_names, [])
+        self.assertFalse(layers[0].writable)
+        self.assertEqual(model.allowed_actions(layers[0], "UmeMap:Bostad"),
+                         [model.ACTION_CLIP_MINE, model.ACTION_NOTHING])
+
+    def test_an_overlap_from_an_older_server_counts_with_its_type_names(self):
+        layers = model.affected_layers([
+            self._overlap("1", type_names=self.ALL, writable_type_names=None),
+            self._overlap("2", type_names=self.ALL, writable_type_names=["UmeMap:Fast"]),
+        ], [], SERVICE)
+        self.assertEqual(layers[0].writable_type_names, ["UmeMap:Fast"])
+
+    def test_no_clipping_is_offered_when_the_user_may_change_no_variant(self):
+        overlap = self._overlap(writable=False, type_names=self.ALL, writable_type_names=[])
+        layers = model.affected_layers([overlap], _existing("UmeMap:Fast"), SERVICE)
+        self.assertFalse(layers[0].writable)
+        self.assertNotIn(model.ACTION_CLIP_THEIRS, model.allowed_actions(layers[0], "UmeMap:Bostad"))
+        plan = model.build_plan(layers, {layers[0].identity: model.ACTION_CLIP_THEIRS}, [overlap], "UmeMap:Bostad")
+        self.assertEqual(plan.neighbours, [])
+
+    def test_a_writable_layer_is_in_the_map_only_if_a_writable_variant_is(self):
+        overlap = self._overlap(type_names=self.ALL, writable_type_names=["UmeMap:FastVariant"])
+        readable_only = model.affected_layers([overlap], _existing("UmeMap:Fast"), SERVICE)[0]
+        self.assertFalse(readable_only.in_map)
+        self.assertTrue(readable_only.addable)
+        self.assertEqual(readable_only.add_type_name, "UmeMap:FastVariant")
+        writable = model.affected_layers([overlap], _existing("umemap:fastvariant"), SERVICE)[0]
+        self.assertTrue(writable.in_map)
+        self.assertFalse(writable.addable)
+
+    def test_a_layer_the_user_may_not_change_is_in_the_map_through_any_variant(self):
+        overlap = self._overlap(writable=False, type_names=self.ALL, writable_type_names=[])
+        layer = model.affected_layers([overlap], _existing("UmeMap:FastVariant"), SERVICE)[0]
+        self.assertTrue(layer.in_map)
+        self.assertEqual(layer.add_type_name, "UmeMap:Fast")
+
+    def test_the_first_writable_type_name_is_added_to_the_map(self):
+        overlap = self._overlap(type_names=self.ALL, writable_type_names=["UmeMap:FastVariant", "UmeMap:Fast"])
+        self.assertEqual(model.affected_layers([overlap], [], SERVICE)[0].add_type_name, "UmeMap:FastVariant")
+
+    def test_the_plan_carries_the_writable_type_names(self):
+        overlap = self._overlap(type_names=self.ALL, writable_type_names=["UmeMap:FastVariant"])
+        layers = model.affected_layers([overlap], [], SERVICE)
+        plan = model.build_plan(layers, {layers[0].identity: model.ACTION_CLIP_THEIRS}, [overlap], "UmeMap:Bostad")
+        self.assertEqual(plan.neighbours[0].writable_type_names, ["UmeMap:FastVariant"])
+        self.assertEqual(plan.neighbours[0].type_names, self.ALL)
+
+
 class SplitTests(unittest.TestCase):
     def test_several_parts_become_objects_when_allowed(self):
         self.assertEqual(model.decide_trim(3, False, allow_split=True), model.TRIM_SPLIT_INTO)
