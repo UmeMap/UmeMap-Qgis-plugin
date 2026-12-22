@@ -48,14 +48,26 @@ class BuildRequestTests(unittest.TestCase):
 
     def test_body_has_key_feature_id_and_geometry(self):
         entries = [
-            model.SnapshotEntry(key="new:-1", feature_id=None, geometry=SQUARE),
+            model.SnapshotEntry(key="new:-1", feature_id=None, geometry=SQUARE, is_new=True),
             model.SnapshotEntry(key="1001", feature_id="1001", geometry=SQUARE),
         ]
         body = json.loads(model.build_request_body(entries).decode("utf-8"))
         self.assertEqual(len(body["features"]), 2)
-        self.assertEqual(body["features"][0], {"key": "new:-1", "featureId": None, "geometry": SQUARE})
+        self.assertEqual(body["features"][0], {"key": "new:-1", "featureId": None, "geometry": SQUARE, "isNew": True})
         self.assertEqual(body["features"][1]["featureId"], "1001")
+        self.assertIs(body["features"][1]["isNew"], False)
         self.assertNotIn("fid", body["features"][1])
+
+    def test_a_new_part_keeps_is_new_when_it_gets_the_id_of_its_source(self):
+        entries = [
+            model.SnapshotEntry(key="new:-1", feature_id=None, geometry=SQUARE, fid=-1, is_new=True),
+            model.SnapshotEntry(key="1001", feature_id="1001", geometry=SQUARE, fid=7),
+        ]
+        parted = model.apply_part_sources(entries, {-1: "1001"})
+        self.assertEqual(parted[0].feature_id, "1001")
+        features = json.loads(model.build_request_body(parted).decode("utf-8"))["features"]
+        self.assertEqual([(f["featureId"], f["isNew"]) for f in features], [("1001", True), ("1001", False)])
+        self.assertEqual(model.merge_entries([], parted, [-1, 7])[0].is_new, True)
 
     def test_body_keeps_non_ascii_as_utf8(self):
         entries = [model.SnapshotEntry(key="Ö", feature_id="Ö", geometry=SQUARE)]

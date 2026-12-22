@@ -120,6 +120,7 @@ class SnapshotEntry:
     feature_id: Optional[str]
     geometry: Dict[str, Any]
     fid: Optional[int] = None  # QGIS feature id in the edit buffer, not sent to the server
+    is_new: bool = False  # True if the object is added in the edit buffer, even if it has the id of its source
 
 
 @dataclass
@@ -778,7 +779,7 @@ def build_request_body(entries: Iterable[SnapshotEntry], deleted_feature_ids: It
     :return: UTF-8 encoded JSON
     """
     features = [
-        {"key": entry.key, "featureId": entry.feature_id, "geometry": entry.geometry}
+        {"key": entry.key, "featureId": entry.feature_id, "geometry": entry.geometry, "isNew": entry.is_new}
         for entry in entries
     ]
     body: Dict[str, Any] = {"features": features}

@@ -34,7 +34,8 @@ def build_entries(layer: QgsVectorLayer, added: Iterable[int], changed: Iterable
     for fid in added:
         geometry = _geometry_json(layer, fid)
         if geometry is not None:
-            entries.append(SnapshotEntry(key=f"new:{fid}", feature_id=None, geometry=geometry, fid=fid))
+            entries.append(SnapshotEntry(
+                key=f"new:{fid}", feature_id=None, geometry=geometry, fid=fid, is_new=True))
 
     for fid in changed:
         geometry = _geometry_json(layer, fid)
